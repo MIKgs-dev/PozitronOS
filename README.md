@@ -1,5 +1,12 @@
 PozitronOS
 
+<img width="1023" height="762" alt="Снимок экрана (359)" src="https://github.com/user-attachments/assets/488bdc95-ae78-46c9-acd3-286cf12e8cbe" />
+<img width="1020" height="766" alt="Снимок экрана (356)" src="https://github.com/user-attachments/assets/ec78ce0c-c41e-48d7-9215-da4bb036ff06" />
+<img width="1023" height="764" alt="Снимок экрана (357)" src="https://github.com/user-attachments/assets/c56efe84-8449-48ee-9980-8d10468737c0" />
+<img width="1022" height="767" alt="Снимок экрана (358)" src="https://github.com/user-attachments/assets/ac1f4a16-8066-44c2-8956-4067b9faebe0" />
+<img width="1022" height="762" alt="Снимок экрана (355)" src="https://github.com/user-attachments/assets/119d52f5-b9b5-4b55-bfb9-1fffa6c83397" />
+
+
 PozitronOS - современная операционная система, написанная МИК gs с использованием искуственного интеллекта. Обычному пользователю может казаться, что ОС, написанная ИИ очень плохая и чем то
 подобным лучше не пользоваться, но это не так. На самом деле ИИ сам по себе не может написать ОС без человека. Наша команда не просто заставляет ИИ писать всю ОС - мы, помимо использования ИИ,
 редактируем, тестируем, собираем и, соответственно, выкладываем код сюда. Без человека ИИ никогда не смог бы написать ОС. Сейчас в проекте в целом есть: полный стек GDT, IDT, IRQ, ISR защита, таймер,
