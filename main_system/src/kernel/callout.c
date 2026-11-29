@@ -77,3 +77,14 @@ void callout_process(uint32_t current_tick) {
         }
     }
 }
+
+void callout_stop_all(void) {
+    callout_t *curr = callout_list;
+    while (curr) {
+        callout_t *next = curr->next;
+        curr->active = 0;
+        curr->next = NULL;
+        curr = next;
+    }
+    callout_list = NULL;
+}

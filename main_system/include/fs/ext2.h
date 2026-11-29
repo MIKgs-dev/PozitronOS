@@ -5,6 +5,8 @@
 #include "drivers/disk.h"
 #include "fs/vfs.h"
 
+#define EXT2_DIR_ENTRY_HEADER_SIZE 8
+
 #define EXT2_SUPER_MAGIC 0xEF53
 #define EXT2_ROOT_INO 2
 #define EXT2_BAD_INO 1
@@ -16,6 +18,7 @@
 #define EXT2_S_IFDIR  0x4000
 #define EXT2_S_IFCHR  0x2000
 #define EXT2_S_IFIFO  0x1000
+#define EXT2_S_IFMT   0xF000
 
 #define EXT2_S_ISUID 0x0800
 #define EXT2_S_ISGID 0x0400
@@ -39,6 +42,12 @@
 #define EXT2_FT_FIFO     5
 #define EXT2_FT_SOCK     6
 #define EXT2_FT_SYMLINK  7
+
+#define EXT2_NDIR_BLOCKS 12
+#define EXT2_IND_BLOCK   12
+#define EXT2_DIND_BLOCK  13
+#define EXT2_TIND_BLOCK  14
+#define EXT2_N_BLOCKS    15
 
 struct ext2_superblock {
     uint32_t s_inodes_count;
@@ -130,15 +139,22 @@ struct ext2_private {
     uint32_t inodes_per_group;
     uint32_t groups_count;
     struct ext2_group_desc* groups;
+    uint32_t groups_alloc_size;
+    uint32_t part_offset;
+    int      part_index;
     uint8_t* block_buf;
     uint8_t* inode_buf;
     uint8_t* bitmap_buf;
     uint8_t* dir_buf;
+    uint8_t* indirect_buf;
+    uint8_t* indirect_buf2;
+    uint8_t* indirect_buf3;
     disk_t* disk;
 };
 
 void ext2_init(void);
 int ext2_format(disk_t* disk);
 int ext2_check(disk_t* disk);
+int ext2_read_inode(struct ext2_private* priv, uint32_t ino, struct ext2_inode* inode);
 
 #endif

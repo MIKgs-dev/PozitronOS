@@ -56,6 +56,11 @@
 #define ATA_CMD_FLUSH_CACHE              0xE7
 #define ATA_CMD_FLUSH_CACHE_EXT          0xEA
 #define ATA_CMD_IDENTIFY_DEVICE          0xEC
+#define ATA_CMD_READ_MULTIPLE            0xC4
+#define ATA_CMD_WRITE_MULTIPLE           0xC5
+#define ATA_CMD_SET_MULTIPLE_MODE        0xC6
+#define ATA_CMD_READ_MULTIPLE_EXT        0x29
+#define ATA_CMD_WRITE_MULTIPLE_EXT       0x39
 
 // Типы устройств
 #define ATA_DEV_NONE    0
@@ -86,6 +91,9 @@ typedef struct ata_device {
     
     uint8_t lba48_supported;
     uint8_t dma_supported;
+
+    uint8_t use_multi;
+    uint8_t multi_sectors;
 } ata_device_t;
 
 // Структура канала (полная, без forward declaration проблем)

@@ -9,6 +9,7 @@ void* memcpy(void* dest, const void* src, size_t num);
 void* memmove(void* dest, const void* src, size_t num);
 int memcmp(const void* ptr1, const void* ptr2, size_t num);
 void* memchr(const void* ptr, int value, size_t num);
+void fast_memcpy(void* dst, const void* src, uint32_t bytes);
 
 // String functions
 size_t strlen(const char* str);
@@ -33,5 +34,8 @@ int atoi(const char* str);
 
 char* strtok(char* str, const char* delim);
 char* strtok_r(char* str, const char* delim, char** saveptr);
+
+int toupper(int c);
+int tolower(int c);
 
 #endif // _STRING_H

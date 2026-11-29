@@ -7,6 +7,7 @@
 #include "kernel/multiboot.h"
 #include "lib/bmp.h"
 #include "fs/vfs.h"
+#include "lib/string.h"
 
 // Шрифт 8x16 (первые 128 символов ASCII)
 static const uint8_t font_8x16[2048] = {
@@ -400,7 +401,7 @@ static const uint8_t font_8x16_rus[1024] = {
     0x44, 0x24, 0x1C, 0x14, 0x24, 0x44, 0x00, 0x00
 };
 
-#define MAX_DIRTY_RECTS 32
+#define MAX_DIRTY_RECTS 128
 #define BACKGROUND_CACHED 1
 
 uint32_t* wallpaper_pixels = NULL;
@@ -442,19 +443,54 @@ static uint32_t* background_cache = NULL;
 static uint8_t background_cached = 0;
 
 void vesa_enable_wc(void) {
-    uint32_t base = (uint32_t)fb.address & 0xFFFFF000;
-    uint32_t size_mb = (fb.width * fb.height * fb.bpp / 8) / (1024 * 1024) + 1;
+    uint32_t phys_base = (uint32_t)fb.address;
+    uint32_t size_mb = (fb.width * fb.height * (fb.bpp / 8)) / (1024 * 1024) + 1;
     
-    asm volatile(
-        "mov $0x2FF, %%ecx\n"
-        "rdmsr\n"
-        "or $0xC00, %%eax\n"
-        "wrmsr\n"
-        :::
-        "eax", "ecx", "edx"
-    );
+    uint32_t eax, edx;
+    asm volatile("cpuid" : "=a"(eax), "=d"(edx) : "a"(1) : "ebx", "ecx");
+    if (!(edx & (1 << 12))) {
+        serial_puts("[VESA] MTRR not supported\n");
+        return;
+    }
     
-    serial_puts("[VESA] Write-Combining enabled for LFB\n");
+    uint64_t cap;
+    asm volatile("rdmsr" : "=A"(cap) : "c"(0xFE));
+    int num_regs = (cap & 0xFF);
+    
+    serial_puts("[VESA] MTRR: ");
+    serial_puts_num(num_regs);
+    serial_puts(" registers available\n");
+    
+    for (int i = 0; i < num_regs; i++) {
+        uint32_t msr_physmask = 0x201 + i * 2;
+        uint64_t mask_val;
+        asm volatile("rdmsr" : "=A"(mask_val) : "c"(msr_physmask));
+        
+        if ((mask_val & 0x800) == 0) {
+            uint64_t base_val = phys_base | 1;
+            asm volatile("wrmsr" : : "c"(0x200 + i * 2), "A"(base_val));
+            
+            uint64_t size_mask = (~((uint64_t)size_mb * 1024 * 1024 - 1)) & 0xFFFFFFFFFFFFF000ULL;
+            uint64_t mask_val_new = size_mask | 0x800;
+            asm volatile("wrmsr" : : "c"(msr_physmask), "A"(mask_val_new));
+            
+            serial_puts("[VESA] MTRR WC enabled for LFB (register ");
+            serial_puts_num(i);
+            serial_puts(")\n");
+            serial_puts("[VESA] Physical base: 0x");
+            uint32_t addr = phys_base;
+            char hex[] = "0123456789ABCDEF";
+            for(int j = 28; j >= 0; j -= 4) {
+                if(addr >> j) serial_write(hex[(addr >> j) & 0xF]);
+            }
+            serial_puts("\n");
+            serial_puts("[VESA] Size: ");
+            serial_puts_num(size_mb);
+            serial_puts(" MB\n");
+            return;
+        }
+    }
+    serial_puts("[VESA] WARNING: No free MTRR registers\n");
 }
 
 void vesa_init_dirty(void) {
@@ -465,60 +501,79 @@ void vesa_init_dirty(void) {
 
 void vesa_mark_dirty(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     if (!dirty_system_initialized) return;
-    
-    if (x >= fb.width) return;
-    if (y >= fb.height) return;
-    if (x + w > fb.width) w = fb.width - x;
-    if (y + h > fb.height) h = fb.height - y;
+
+    if (x >= fb.width || y >= fb.height || w == 0 || h == 0) return;
+    if (w > fb.width - x) w = fb.width - x;
+    if (h > fb.height - y) h = fb.height - y;
     if (w == 0 || h == 0) return;
-    
-    if (w > 200) {
-        x = x + (w - 200) / 2;
-        w = 200;
-    }
-    if (h > 200) {
-        y = y + (h - 200) / 2;
-        h = 200;
-    }
-    
+
+    uint32_t saved_eflags;
+    asm volatile("pushfl; popl %0; cli" : "=r"(saved_eflags));
+
+    uint32_t rx = x;
+    uint32_t ry = y;
+    uint32_t rw = w;
+    uint32_t rh = h;
+
     for (uint32_t i = 0; i < dirty_count; i++) {
         dirty_rect_t* r = &dirty_rects[i];
-        
-        if (x >= r->x && y >= r->y && 
-            x + w <= r->x + r->w && y + h <= r->y + r->h) {
-            return;
+        if (r->w == 0 || r->h == 0) continue;
+
+        uint32_t r_right = r->x + r->w;
+        uint32_t r_bottom = r->y + r->h;
+        uint32_t cur_right = rx + rw;
+        uint32_t cur_bottom = ry + rh;
+
+        if (rx >= r->x && ry >= r->y && cur_right <= r_right && cur_bottom <= r_bottom) {
+            goto mark_done;
         }
-        
-        if (r->x >= x && r->y >= y && 
-            r->x + r->w <= x + w && r->y + r->h <= y + h) {
-            r->x = x; r->y = y; r->w = w; r->h = h;
-            return;
+
+        if (rx <= r->x && ry <= r->y && cur_right >= r_right && cur_bottom >= r_bottom) {
+            r->x = rx;
+            r->y = ry;
+            r->w = rw;
+            r->h = rh;
+            goto mark_done;
         }
-        
-        if (x < r->x + r->w && x + w > r->x &&
-            y < r->y + r->h && y + h > r->y) {
-            uint32_t new_x = (x < r->x) ? x : r->x;
-            uint32_t new_y = (y < r->y) ? y : r->y;
-            uint32_t new_w = ((x + w > r->x + r->w) ? x + w : r->x + r->w) - new_x;
-            uint32_t new_h = ((y + h > r->y + r->h) ? y + h : r->y + r->h) - new_y;
-            
-            if (new_w > 200) new_w = 200;
-            if (new_h > 200) new_h = 200;
-            
-            r->x = new_x; r->y = new_y; r->w = new_w; r->h = new_h;
-            return;
+
+        if (rx < r_right && cur_right > r->x && ry < r_bottom && cur_bottom > r->y) {
+            uint32_t new_x = (rx < r->x) ? rx : r->x;
+            uint32_t new_y = (ry < r->y) ? ry : r->y;
+            uint32_t new_right = (cur_right > r_right) ? cur_right : r_right;
+            uint32_t new_bottom = (cur_bottom > r_bottom) ? cur_bottom : r_bottom;
+
+            r->w = 0;
+            r->h = 0;
+
+            rx = new_x;
+            ry = new_y;
+            rw = new_right - new_x;
+            rh = new_bottom - new_y;
         }
     }
-    
+
+    for (uint32_t i = 0; i < dirty_count; i++) {
+        if (dirty_rects[i].w == 0 || dirty_rects[i].h == 0) {
+            dirty_rects[i].x = rx;
+            dirty_rects[i].y = ry;
+            dirty_rects[i].w = rw;
+            dirty_rects[i].h = rh;
+            goto mark_done;
+        }
+    }
+
     if (dirty_count < MAX_DIRTY_RECTS) {
-        dirty_rects[dirty_count].x = x;
-        dirty_rects[dirty_count].y = y;
-        dirty_rects[dirty_count].w = w;
-        dirty_rects[dirty_count].h = h;
+        dirty_rects[dirty_count].x = rx;
+        dirty_rects[dirty_count].y = ry;
+        dirty_rects[dirty_count].w = rw;
+        dirty_rects[dirty_count].h = rh;
         dirty_count++;
     } else {
         vesa_mark_dirty_all();
     }
+
+mark_done:
+    if (saved_eflags & 0x200) asm volatile("sti");
 }
 
 void vesa_mark_dirty_all(void) {
@@ -529,11 +584,6 @@ void vesa_mark_dirty_all(void) {
     dirty_rects[0].y = 0;
     dirty_rects[0].w = fb.width;
     dirty_rects[0].h = fb.height;
-}
-
-void vesa_wait_vsync(void) {
-    while ((inb(0x3DA) & 0x08));
-    while (!(inb(0x3DA) & 0x08));
 }
 
 static inline void fast_copy(uint32_t* dst, uint32_t* src, uint32_t words) {
@@ -563,67 +613,94 @@ static inline void fast_copy_word(uint16_t* dst, uint16_t* src, uint32_t words) 
     );
 }
 
+static inline void fast_fill(uint32_t* dst, uint32_t value, uint32_t count) {
+    asm volatile (
+        "rep stosl\n"
+        : "+D" (dst), "+c" (count)
+        : "a" (value)
+        : "memory"
+    );
+}
+
 void vesa_update_dirty(void) {
     if (!dirty_system_initialized || !double_buffer_enabled || !back_buffer || !fb.found) {
         return;
     }
-
     if (dirty_count == 0) return;
 
-    vesa_wait_vsync();
+    dirty_rect_t snapshot[MAX_DIRTY_RECTS];
+    uint32_t snap_count;
 
-    uint32_t bytes_per_pixel = fb.bpp / 8;
+    uint32_t saved_eflags;
+    asm volatile("pushfl; popl %0; cli" : "=r"(saved_eflags));
+    snap_count = dirty_count;
+    if (snap_count > MAX_DIRTY_RECTS) snap_count = MAX_DIRTY_RECTS;
+    for (uint32_t i = 0; i < snap_count; i++) {
+        snapshot[i] = dirty_rects[i];
+    }
+    dirty_count = 0;
+    if (saved_eflags & 0x200) asm volatile("sti");
 
-    for (uint32_t i = 0; i < dirty_count; i++) {
-        dirty_rect_t* r = &dirty_rects[i];
-        
+    for (uint32_t i = 0; i < snap_count; i++) {
+        if (snapshot[i].w == 0 || snapshot[i].h == 0) continue;
+        for (uint32_t j = i + 1; j < snap_count; j++) {
+            if (snapshot[j].w == 0 || snapshot[j].h == 0) continue;
+            dirty_rect_t* a = &snapshot[i];
+            dirty_rect_t* b = &snapshot[j];
+            if (a->x < b->x + b->w + 16 && a->x + a->w + 16 > b->x &&
+                a->y < b->y + b->h + 16 && a->y + a->h + 16 > b->y) {
+                uint32_t new_x = (a->x < b->x) ? a->x : b->x;
+                uint32_t new_y = (a->y < b->y) ? a->y : b->y;
+                uint32_t new_right = (a->x + a->w > b->x + b->w) ? (a->x + a->w) : (b->x + b->w);
+                uint32_t new_bottom = (a->y + a->h > b->y + b->h) ? (a->y + a->h) : (b->y + b->h);
+                a->x = new_x;
+                a->y = new_y;
+                a->w = new_right - new_x;
+                a->h = new_bottom - new_y;
+                b->w = 0;
+                b->h = 0;
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < snap_count; i++) {
+        dirty_rect_t* r = &snapshot[i];
+        if (r->w == 0 || r->h == 0) continue;
         if (r->x >= fb.width || r->y >= fb.height) continue;
         uint32_t width = r->w;
-        if (r->x + width > fb.width) width = fb.width - r->x;
+        if (width > fb.width - r->x) width = fb.width - r->x;
         uint32_t height = r->h;
-        if (r->y + height > fb.height) height = fb.height - r->y;
-        
+        if (height > fb.height - r->y) height = fb.height - r->y;
+        if (width == 0 || height == 0) continue;
+
         if (fb.bpp == 32) {
             for (uint32_t y = r->y; y < r->y + height; y++) {
                 uint32_t* src = (uint32_t*)((uint8_t*)back_buffer + y * fb.pitch + r->x * 4);
                 uint32_t* dst = (uint32_t*)((uint8_t*)fb.address + y * fb.pitch + r->x * 4);
                 fast_copy(dst, src, width);
             }
-        }
-        else if (fb.bpp == 24) {
+        } else if (fb.bpp == 24) {
             uint32_t row_bytes = width * 3;
             uint32_t words = row_bytes / 4;
             uint32_t tail = row_bytes % 4;
-            
             for (uint32_t y = r->y; y < r->y + height; y++) {
                 uint32_t* src = (uint32_t*)((uint8_t*)back_buffer + y * fb.pitch + r->x * 3);
                 uint32_t* dst = (uint32_t*)((uint8_t*)fb.address + y * fb.pitch + r->x * 3);
-                
-                if (words > 0) {
-                    fast_copy(dst, src, words);
-                }
+                if (words > 0) fast_copy(dst, src, words);
                 if (tail > 0) {
                     uint8_t* src8 = (uint8_t*)src + words * 4;
                     uint8_t* dst8 = (uint8_t*)dst + words * 4;
-                    for (uint32_t b = 0; b < tail; b++) {
-                        dst8[b] = src8[b];
-                    }
+                    for (uint32_t b = 0; b < tail; b++) dst8[b] = src8[b];
                 }
             }
-        }
-        else if (fb.bpp == 16) {
+        } else if (fb.bpp == 16) {
             for (uint32_t y = r->y; y < r->y + height; y++) {
                 uint16_t* src = (uint16_t*)((uint8_t*)back_buffer + y * fb.pitch + r->x * 2);
                 uint16_t* dst = (uint16_t*)((uint8_t*)fb.address + y * fb.pitch + r->x * 2);
-                
-                for (uint32_t p = 0; p < width; p++) {
-                    dst[p] = src[p];
-                }
+                for (uint32_t p = 0; p < width; p++) dst[p] = src[p];
             }
         }
     }
-
-    vesa_clear_dirty();
 }
 
 void vesa_clear_dirty(void) {
@@ -700,30 +777,42 @@ void vesa_restore_background(void) {
 
 void vesa_restore_background_dirty(void) {
     if (!background_cached || !background_cache || !back_buffer || dirty_count == 0) return;
-    
+
+    dirty_rect_t snapshot[MAX_DIRTY_RECTS];
+    uint32_t snap_count;
+
+    uint32_t saved_eflags;
+    asm volatile("pushfl; popl %0; cli" : "=r"(saved_eflags));
+    snap_count = dirty_count;
+    if (snap_count > MAX_DIRTY_RECTS) snap_count = MAX_DIRTY_RECTS;
+    for (uint32_t i = 0; i < snap_count; i++) {
+        snapshot[i] = dirty_rects[i];
+    }
+    if (saved_eflags & 0x200) asm volatile("sti");
+
     uint32_t bytes_per_pixel = fb.bpp / 8;
-    uint32_t bytes_per_line = fb.width * bytes_per_pixel;
+    uint32_t cache_stride = fb.width * bytes_per_pixel;
+    uint32_t bb_stride = fb.pitch;
     uint8_t* bb = (uint8_t*)back_buffer;
     uint8_t* cache = (uint8_t*)background_cache;
-    
-    uint32_t cursor_x, cursor_y, cursor_w, cursor_h;
-    vesa_cursor_get_area(&cursor_x, &cursor_y, &cursor_w, &cursor_h);
-    
-    for (uint32_t i = 0; i < dirty_count; i++) {
-        dirty_rect_t* r = &dirty_rects[i];
-        
+
+    for (uint32_t i = 0; i < snap_count; i++) {
+        dirty_rect_t* r = &snapshot[i];
+
         if (r->x >= fb.width || r->y >= fb.height) continue;
         uint32_t width = r->w;
         if (r->x + width > fb.width) width = fb.width - r->x;
-        
+        uint32_t height = r->h;
+        if (r->y + height > fb.height) height = fb.height - r->y;
+
         uint32_t copy_bytes = width * bytes_per_pixel;
         uint32_t words = copy_bytes / 4;
         uint32_t tail = copy_bytes % 4;
-        
-        for (uint32_t y = r->y; y < r->y + r->h && y < fb.height; y++) {
-            uint8_t* src_ptr = cache + (y * bytes_per_line) + (r->x * bytes_per_pixel);
-            uint8_t* dst_ptr = bb + (y * bytes_per_line) + (r->x * bytes_per_pixel);
-            
+
+        for (uint32_t y = r->y; y < r->y + height; y++) {
+            uint8_t* src_ptr = cache + (y * cache_stride) + (r->x * bytes_per_pixel);
+            uint8_t* dst_ptr = bb + (y * bb_stride) + (r->x * bytes_per_pixel);
+
             if (fb.bpp == 32) {
                 fast_copy((uint32_t*)dst_ptr, (uint32_t*)src_ptr, words);
             } else {
@@ -737,6 +826,56 @@ void vesa_restore_background_dirty(void) {
                         tail_dst[b] = tail_src[b];
                     }
                 }
+            }
+        }
+    }
+}
+
+void vesa_restore_rect_from_cache(int32_t x, int32_t y, uint32_t w, uint32_t h) {
+    if (!background_cached || !background_cache || !back_buffer) return;
+    if (w == 0 || h == 0) return;
+
+    if (x < 0) {
+        uint32_t cut = (uint32_t)(-x);
+        if (cut >= w) return;
+        w -= cut;
+        x = 0;
+    }
+    if (y < 0) {
+        uint32_t cut = (uint32_t)(-y);
+        if (cut >= h) return;
+        h -= cut;
+        y = 0;
+    }
+
+    uint32_t sx = (uint32_t)x;
+    uint32_t sy = (uint32_t)y;
+    if (sx >= fb.width || sy >= fb.height) return;
+    if (w > fb.width - sx) w = fb.width - sx;
+    if (h > fb.height - sy) h = fb.height - sy;
+    if (w == 0 || h == 0) return;
+
+    uint32_t bytes_per_pixel = fb.bpp / 8;
+    uint32_t cache_stride = fb.width * bytes_per_pixel;
+    uint32_t bb_stride = fb.pitch;
+    uint8_t* bb = (uint8_t*)back_buffer;
+    uint8_t* cache = (uint8_t*)background_cache;
+
+    uint32_t copy_bytes = w * bytes_per_pixel;
+    uint32_t words = copy_bytes / 4;
+    uint32_t tail = copy_bytes % 4;
+
+    for (uint32_t row = 0; row < h; row++) {
+        uint8_t* src = cache + ((sy + row) * cache_stride) + (sx * bytes_per_pixel);
+        uint8_t* dst = bb + ((sy + row) * bb_stride) + (sx * bytes_per_pixel);
+        if (fb.bpp == 32) {
+            fast_copy((uint32_t*)dst, (uint32_t*)src, words);
+        } else {
+            if (words > 0) fast_copy((uint32_t*)dst, (uint32_t*)src, words);
+            if (tail > 0) {
+                uint8_t* ts = src + words * 4;
+                uint8_t* td = dst + words * 4;
+                for (uint32_t b = 0; b < tail; b++) td[b] = ts[b];
             }
         }
     }
@@ -835,8 +974,6 @@ void vesa_disable_double_buffer(void) {
 
 void vesa_swap_buffers(void) {
     if (!double_buffer_enabled || !back_buffer || !fb.found) return;
-
-    vesa_wait_vsync();
     
     uint8_t* fb_ptr = (uint8_t*)fb.address;
     uint8_t* bb_ptr = (uint8_t*)back_buffer;
@@ -983,13 +1120,21 @@ init_systems:
     serial_puts_num(fb.pitch);
     serial_puts(")\n");
 
-    vesa_enable_wc();
+    // vesa_enable_wc();
     
     return 1;
 }
 
 void vesa_put_pixel(uint32_t x, uint32_t y, color_t color) {
     if(!fb.found || x >= fb.width || y >= fb.height) return;
+    
+    if (fb.bpp == 32) {
+        uint8_t* buffer = (double_buffer_enabled && back_buffer)
+            ? ((uint8_t*)back_buffer + y * fb.pitch + x * 4)
+            : ((uint8_t*)fb.address + y * fb.pitch + x * 4);
+        *(uint32_t*)buffer = color;
+        return;
+    }
     
     uint32_t bytes_per_pixel = fb.bpp / 8;
     uint8_t* buffer;
@@ -1000,9 +1145,7 @@ void vesa_put_pixel(uint32_t x, uint32_t y, color_t color) {
         buffer = (uint8_t*)fb.address + y * fb.pitch + x * bytes_per_pixel;
     }
     
-    if (bytes_per_pixel == 4) {
-        *(uint32_t*)buffer = color;
-    } else if (bytes_per_pixel == 3) {
+    if (bytes_per_pixel == 3) {
         buffer[0] = color & 0xFF;
         buffer[1] = (color >> 8) & 0xFF;
         buffer[2] = (color >> 16) & 0xFF;
@@ -1041,6 +1184,22 @@ void vesa_draw_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, color_t colo
     
     uint32_t max_x = (x + w > fb.width) ? fb.width : x + w;
     uint32_t max_y = (y + h > fb.height) ? fb.height : y + h;
+    
+    if (x >= max_x || y >= max_y) return;
+    
+    if (fb.bpp == 32) {
+        uint8_t* base = (double_buffer_enabled && back_buffer)
+            ? (uint8_t*)back_buffer
+            : (uint8_t*)fb.address;
+        uint32_t pitch = fb.pitch;
+        uint32_t row_count = max_x - x;
+        
+        for (uint32_t dy = y; dy < max_y; dy++) {
+            uint32_t* row = (uint32_t*)(base + dy * pitch + x * 4);
+            fast_fill(row, color, row_count);
+        }
+        return;
+    }
     
     for(uint32_t dy = y; dy < max_y; dy++) {
         for(uint32_t dx = x; dx < max_x; dx++) {
@@ -1369,4 +1528,66 @@ void vesa_clear_dirty_region(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
             }
         }
     }
+}
+
+void vesa_blit(uint32_t dst_x, uint32_t dst_y, const uint32_t* src, uint32_t w, uint32_t h) {
+    if (!fb.found || !src) return;
+    if (dst_x >= fb.width || dst_y >= fb.height) return;
+    
+    uint32_t max_w = (dst_x + w > fb.width) ? fb.width - dst_x : w;
+    uint32_t max_h = (dst_y + h > fb.height) ? fb.height - dst_y : h;
+    
+    if (fb.bpp == 32) {
+        uint8_t* base = (double_buffer_enabled && back_buffer)
+            ? (uint8_t*)back_buffer
+            : (uint8_t*)fb.address;
+        uint32_t pitch = fb.pitch;
+        
+        for (uint32_t y = 0; y < max_h; y++) {
+            uint32_t* dst = (uint32_t*)(base + (dst_y + y) * pitch + dst_x * 4);
+            const uint32_t* src_row = src + y * w;
+            fast_memcpy(dst, src_row, max_w * sizeof(uint32_t));
+        }
+    } else {
+        for (uint32_t y = 0; y < max_h; y++) {
+            const uint32_t* src_row = src + y * w;
+            for (uint32_t x = 0; x < max_w; x++) {
+                vesa_put_pixel(dst_x + x, dst_y + y, src_row[x]);
+            }
+        }
+    }
+    vesa_mark_dirty(dst_x, dst_y, w, h);
+}
+
+void vesa_blit_alpha(uint32_t dst_x, uint32_t dst_y, const uint32_t* src, uint32_t w, uint32_t h) {
+    if (!fb.found || !src) return;
+    if (dst_x >= fb.width || dst_y >= fb.height) return;
+    uint32_t max_w = (dst_x + w > fb.width) ? fb.width - dst_x : w;
+    uint32_t max_h = (dst_y + h > fb.height) ? fb.height - dst_y : h;
+    if (fb.bpp != 32) {
+        vesa_blit(dst_x, dst_y, src, w, h);
+        return;
+    }
+    uint8_t* base = (double_buffer_enabled && back_buffer)
+        ? (uint8_t*)back_buffer
+        : (uint8_t*)fb.address;
+    uint32_t pitch = fb.pitch;
+    for (uint32_t y = 0; y < max_h; y++) {
+        uint32_t* dst = (uint32_t*)(base + (dst_y + y) * pitch + dst_x * 4);
+        const uint32_t* src_row = src + y * w;
+        for (uint32_t x = 0; x < max_w; x++) {
+            uint32_t px = src_row[x];
+            uint8_t a = (px >> 24) & 0xFF;
+            if (a == 255) {
+                dst[x] = px;
+            } else if (a > 0) {
+                uint32_t bg = dst[x];
+                uint32_t r = (((px >> 16) & 0xFF) * a + ((bg >> 16) & 0xFF) * (255 - a)) / 255;
+                uint32_t g = (((px >> 8) & 0xFF) * a + ((bg >> 8) & 0xFF) * (255 - a)) / 255;
+                uint32_t b = ((px & 0xFF) * a + (bg & 0xFF) * (255 - a)) / 255;
+                dst[x] = (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+    vesa_mark_dirty(dst_x, dst_y, w, h);
 }

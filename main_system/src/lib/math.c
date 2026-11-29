@@ -1,6 +1,6 @@
 #include "lib/math.h"
+#include <stdint.h>
 
-// Простая таблица для быстрого вычисления
 static const double sin_tbl[] = {
     0.000000, 0.017452, 0.034899, 0.052336, 0.069756, 0.087156, 0.104528, 0.121869, 0.139173, 0.156434,
     0.173648, 0.190809, 0.207912, 0.224951, 0.241922, 0.258819, 0.275637, 0.292372, 0.309017, 0.325568,
@@ -14,7 +14,6 @@ static const double sin_tbl[] = {
     1.000000
 };
 
-// Преобразование радиан в градусы и получение индекса в таблице
 static int rad_to_idx(double rad) {
     double deg = rad * 180.0 / M_PI;
     int idx = (int)(deg + 0.5);
@@ -26,19 +25,16 @@ static int rad_to_idx(double rad) {
 }
 
 double sin(double x) {
-    // Нормализуем угол
     double rad = x;
     while (rad < 0) rad += 2 * M_PI;
     while (rad >= 2 * M_PI) rad -= 2 * M_PI;
     
-    // Определяем квадрант
     int quadrant = (int)(rad / (M_PI / 2));
     double angle = rad - quadrant * (M_PI / 2);
     
     int idx = rad_to_idx(angle);
     double result = sin_tbl[idx];
     
-    // Корректируем знак в зависимости от квадранта
     switch (quadrant % 4) {
         case 0: return result;
         case 1: return result;
@@ -49,11 +45,9 @@ double sin(double x) {
 }
 
 double cos(double x) {
-    // cos(x) = sin(x + PI/2)
     return sin(x + M_PI / 2);
 }
 
-// Простой целочисленный квадратный корень для целых чисел
 static uint32_t int_sqrt(uint32_t x) {
     if (x <= 1) return x;
     
@@ -92,4 +86,56 @@ float sinf(float x) {
 
 float cosf(float x) {
     return sinf(x + 3.14159f / 2.0f);
+}
+
+uint64_t __udivdi3(uint64_t a, uint64_t b) {
+    if (b == 0) return 0;
+    if (a < b) return 0;
+    if ((a >> 32) == 0 && (b >> 32) == 0) {
+        return (uint32_t)a / (uint32_t)b;
+    }
+
+    uint64_t q = 0;
+    uint64_t r = 0;
+    for (int i = 63; i >= 0; i--) {
+        r = (r << 1) | ((a >> i) & 1ULL);
+        if (r >= b) {
+            r -= b;
+            q |= (1ULL << i);
+        }
+    }
+    return q;
+}
+
+uint64_t __umoddi3(uint64_t a, uint64_t b) {
+    if (b == 0) return 0;
+    if (a < b) return a;
+    if ((a >> 32) == 0 && (b >> 32) == 0) {
+        return (uint32_t)a % (uint32_t)b;
+    }
+
+    uint64_t r = 0;
+    for (int i = 63; i >= 0; i--) {
+        r = (r << 1) | ((a >> i) & 1ULL);
+        if (r >= b) {
+            r -= b;
+        }
+    }
+    return r;
+}
+
+int64_t __divdi3(int64_t a, int64_t b) {
+    bool neg = false;
+    uint64_t ua = (a < 0) ? (uint64_t)(-(a + 1)) + 1ULL : (uint64_t)a;
+    uint64_t ub = (b < 0) ? (uint64_t)(-(b + 1)) + 1ULL : (uint64_t)b;
+    if ((a < 0) != (b < 0)) neg = true;
+    uint64_t uq = __udivdi3(ua, ub);
+    return neg ? (int64_t)(~uq + 1ULL) : (int64_t)uq;
+}
+
+int64_t __moddi3(int64_t a, int64_t b) {
+    uint64_t ua = (a < 0) ? (uint64_t)(-(a + 1)) + 1ULL : (uint64_t)a;
+    uint64_t ub = (b < 0) ? (uint64_t)(-(b + 1)) + 1ULL : (uint64_t)b;
+    uint64_t ur = __umoddi3(ua, ub);
+    return (a < 0) ? (int64_t)(~ur + 1ULL) : (int64_t)ur;
 }

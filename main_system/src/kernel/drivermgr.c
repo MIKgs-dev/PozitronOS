@@ -11,6 +11,7 @@
 #include "lib/string.h"
 #include "lib/mini_printf.h"
 #include "core/event.h"
+#include "drivers/audio.h"
 #include <stdarg.h>
 
 static driver_module_t** modules = NULL;
@@ -24,6 +25,7 @@ static driver_connector_t* storage_drv = NULL;
 static driver_connector_t* input_drv = NULL;
 static driver_connector_t* audio_drv = NULL;
 static driver_connector_t* network_drv = NULL;
+static driver_connector_t* time_drv = NULL;
 
 static uint32_t next_device_id = 1;
 
@@ -73,8 +75,14 @@ static void drv_log(const char* fmt, ...) {
     va_start(args, fmt);
     vsprintf(buf, fmt, args);
     va_end(args);
+
     serial_puts("[INF] ");
     serial_puts(buf);
+
+    size_t len = strlen(buf);
+    if (len == 0 || buf[len - 1] != '\n') {
+        serial_puts("\n");
+    }
 }
 
 static void drv_error(const char* fmt, ...) {
@@ -83,8 +91,14 @@ static void drv_error(const char* fmt, ...) {
     va_start(args, fmt);
     vsprintf(buf, fmt, args);
     va_end(args);
+
     serial_puts("[ERR] ");
     serial_puts(buf);
+
+    size_t len = strlen(buf);
+    if (len == 0 || buf[len - 1] != '\n') {
+        serial_puts("\n");
+    }
 }
 
 static void drv_warn(const char* fmt, ...) {
@@ -93,8 +107,14 @@ static void drv_warn(const char* fmt, ...) {
     va_start(args, fmt);
     vsprintf(buf, fmt, args);
     va_end(args);
+
     serial_puts("[WRN] ");
     serial_puts(buf);
+
+    size_t len = strlen(buf);
+    if (len == 0 || buf[len - 1] != '\n') {
+        serial_puts("\n");
+    }
 }
 
 static hw_device_t* drv_device_create(hw_type_t type, hw_device_t* parent) {
@@ -178,7 +198,14 @@ static void drv_device_dump(void) {
     serial_puts("PozitronOS Device Tree:\n");
     serial_puts("========================\n\n");
     
-    serial_puts("[CPU]\n");
+    hw_device_t* cpu_dev = scanner_find_by_type(DEV_CPU);
+    if (cpu_dev && cpu_dev->name[0]) {
+        serial_puts("[CPU] ");
+        serial_puts(cpu_dev->name);
+        serial_puts("\n");
+    } else {
+        serial_puts("[CPU]\n");
+    }
     
     serial_puts("  +-- [PCI Bus]\n");
     
@@ -226,10 +253,18 @@ static void drv_device_dump(void) {
         if (dev->bus == BUS_ISA) {
             isa_cur++;
             const char* type_str = scanner_type_to_string(dev->type);
+            const char* drv_name = "none";
             
-            serial_printf("       %s   +-- [%s] %s\n",
+            if (video_drv && video_drv->device == dev) drv_name = video_drv->name;
+            else if (storage_drv && storage_drv->device == dev) drv_name = storage_drv->name;
+            else if (input_drv && input_drv->device == dev) drv_name = input_drv->name;
+            else if (audio_drv && audio_drv->device == dev) drv_name = audio_drv->name;
+            else if (network_drv && network_drv->device == dev) drv_name = network_drv->name;
+            else if (time_drv && time_drv->device == dev) drv_name = time_drv->name;
+            
+            serial_printf("       %s   +-- [%s] %s -> %s\n",
                          isa_cur == isa_total ? " " : "|",
-                         type_str, dev->name);
+                         type_str, dev->name, drv_name);
         }
         dev = dev->next;
     }
@@ -244,6 +279,21 @@ static void drv_kfree_aligned(void* ptr) { kfree_aligned(ptr); }
 static void* drv_dma_alloc(uint32_t size, uint32_t* phys) { return kmalloc_dma_region(size, phys); }
 static void drv_dma_free(void* virt, uint32_t size) { kfree_dma_region(virt, size); }
 static uint32_t drv_virt_to_phys(void* virt) { return virt_to_phys(virt); }
+
+static void* drv_mmio_map(uint32_t phys, uint32_t size) {
+    if (size == 0) return NULL;
+
+    uint32_t start = phys & 0xFFFFF000;
+    uint32_t end   = (phys + size + PAGE_SIZE - 1) & 0xFFFFF000;
+
+    uint32_t flags = PAGE_PRESENT | PAGE_WRITABLE | PAGE_CACHE_DISABLE | PAGE_WRITETHROUGH;
+
+    for (uint32_t addr = start; addr < end; addr += PAGE_SIZE) {
+        paging_map_page(current_directory, addr, addr, flags);
+    }
+
+    return (void*)phys;
+}
 
 static uint32_t drv_pci_read(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offset, uint8_t size) {
     switch(size) {
@@ -470,6 +520,28 @@ static uint32_t drv_api_device_get_id(hw_device_t* dev) {
     return dev ? dev->id : 0;
 }
 
+static int drv_time_register(driver_connector_t* conn,
+                             rtc_read_fn_t read_fn,
+                             rtc_write_fn_t write_fn,
+                             void* priv) {
+    if (!conn || !read_fn) {
+        drv_error("time_register: invalid arguments\n");
+        return -1;
+    }
+    if (time_drv != NULL) {
+        drv_warn("time_register: source already registered (%s), ignoring %s\n",
+                 time_drv->name ? time_drv->name : "?",
+                 conn->name ? conn->name : "?");
+        return -1;
+    }
+    conn->rtc_read  = read_fn;
+    conn->rtc_write = write_fn;
+    conn->rtc_priv  = priv;
+    time_drv = conn;
+    drv_log("Registered time source: %s\n", conn->name ? conn->name : "?");
+    return 0;
+}
+
 static int drv_notify_device(device_notification_t* notification) {
     if (!notification || !notification->device) {
         drv_error("Invalid notification!\n");
@@ -667,6 +739,20 @@ static int drvman_unregister_notify_callback(device_notify_callback_t callback) 
     return -1;
 }
 
+static int drvman_time_get(rtc_time_t* out) {
+    if (!time_drv || !time_drv->rtc_read) return -1;
+    return time_drv->rtc_read(time_drv->rtc_priv, out);
+}
+
+static int drvman_time_set(const rtc_time_t* in) {
+    if (!time_drv || !time_drv->rtc_write) return -1;
+    return time_drv->rtc_write(time_drv->rtc_priv, in);
+}
+
+static int drvman_time_available(void) {
+    return (time_drv && time_drv->rtc_read) ? 1 : 0;
+}
+
 static driver_api_t drv_api = {
     .version_major = DRV_API_VERSION_MAJOR,
     .version_minor = DRV_API_VERSION_MINOR,
@@ -678,6 +764,7 @@ static driver_api_t drv_api = {
     .dma_alloc = drv_dma_alloc,
     .dma_free = drv_dma_free,
     .virt_to_phys = drv_virt_to_phys,
+    .mmio_map = drv_mmio_map,
     .memset = drv_memset,
     .memcpy = drv_memcpy,
     .memcmp = drv_memcmp,
@@ -716,6 +803,7 @@ static driver_api_t drv_api = {
     .watchdog_stop = drv_watchdog_stop,
     .watchdog_triggered = drv_watchdog_triggered,
     .notify_device = drv_notify_device,
+    .time_register = drv_time_register,
 };
 
 static void* drvman_video_fb(void) { return video_drv ? video_drv->fb_addr() : NULL; }
@@ -746,10 +834,34 @@ static int drvman_mouse_read(int32_t* x, int32_t* y, uint8_t* btns) {
 }
 
 static int drvman_audio_play(const void* data, uint32_t size) {
-    return audio_drv && audio_drv->audio_play ? audio_drv->audio_play(data, size) : -1;
+    if (!audio_is_available()) return -1;
+    int h = audio_open(22050, 1, 8);
+    if (h < 0) return -1;
+    int r = audio_write(h, data, size);
+    audio_close(h);
+    return (r > 0) ? 0 : -1;
 }
-static void drvman_audio_stop(void) { if (audio_drv && audio_drv->audio_stop) audio_drv->audio_stop(); }
-static void drvman_audio_set_volume(uint8_t vol) { if (audio_drv && audio_drv->audio_set_volume) audio_drv->audio_set_volume(vol); }
+
+static int drvman_audio_play_ex(const void* data, uint32_t size,
+                                uint32_t rate, uint8_t is_stereo, uint8_t is_16bit) {
+    if (!audio_is_available()) return -1;
+    int h = audio_open(rate, is_stereo ? 2 : 1, is_16bit ? 16 : 8);
+    if (h < 0) return -1;
+    int r = audio_write(h, data, size);
+    audio_close(h);
+    return (r > 0) ? 0 : -1;
+}
+
+static void drvman_audio_stop(void) {
+    if (!audio_is_available()) return;
+    for (int i = 0; i < AUDIO_MAX_STREAMS; i++) {
+        audio_close(i);
+    }
+}
+
+static void drvman_audio_set_volume(uint8_t vol) {
+    audio_set_master_volume(vol);
+}
 
 int drvman_register_builtin(driver_module_t* module) {
     if (!module || !module->name) return -1;
@@ -905,6 +1017,20 @@ static int drvman_attach_driver(driver_module_t* mod, hw_device_t* hw_dev) {
     
     mod->state = DRV_STATE_ACTIVE;
     mod->active = 1;
+
+    if (mod->device_name) {
+        strncpy(hw_dev->name, mod->device_name, 63);
+        hw_dev->name[63] = '\0';
+    }
+    if (mod->device_description) {
+        strncpy(hw_dev->description, mod->device_description, 127);
+        hw_dev->description[127] = '\0';
+    }
+    if (mod->device_type != DEV_UNKNOWN) {
+        hw_dev->type = mod->device_type;
+    }
+    strncpy(hw_dev->driver_name, mod->name, 31);
+    hw_dev->driver_name[31] = '\0';
     
     switch (mod->type) {
         case DRV_TYPE_VIDEO:
@@ -923,11 +1049,20 @@ static int drvman_attach_driver(driver_module_t* mod, hw_device_t* hw_dev) {
             drvman.input_available = 1;
             break;
         case DRV_TYPE_AUDIO:
+            if (audio_register_device(conn) != 0) {
+                drv_warn("audio_register_device failed for %s\n", mod->name);
+            }
             audio_drv = conn;
             drvman.audio_available = 1;
             break;
         case DRV_TYPE_NETWORK:
             network_drv = conn;
+            break;
+        case DRV_TYPE_RTC:
+            if (!time_drv) {
+                time_drv = conn;
+                drv_log("RTC driver registered: %s\n", mod->name);
+            }
             break;
         default: break;
     }
@@ -937,9 +1072,37 @@ static int drvman_attach_driver(driver_module_t* mod, hw_device_t* hw_dev) {
         mod->type == DRV_TYPE_STORAGE ? "STORAGE" :
         mod->type == DRV_TYPE_INPUT ? "INPUT" :
         mod->type == DRV_TYPE_AUDIO ? "AUDIO" :
-        mod->type == DRV_TYPE_NETWORK ? "NETWORK" : "OTHER";
+        mod->type == DRV_TYPE_NETWORK ? "NETWORK" :
+        mod->type == DRV_TYPE_RTC ? "RTC" :
+        mod->type == DRV_TYPE_USB_HOST ? "USB_HOST" :
+        mod->type == DRV_TYPE_USB_DEVICE ? "USB_DEVICE" :
+        mod->type == DRV_TYPE_PCI ? "PCI" :
+        mod->type == DRV_TYPE_ACPI ? "ACPI" : "OTHER";
     
-    drv_log("Attached %s (%s) to device %d\n", mod->name, type_str, hw_dev->id);
+    if (hw_dev->bus == BUS_ISA) {
+        char port_buf[8];
+        uint16_t port = hw_dev->isa.ports[0];
+        const char hex[] = "0123456789ABCDEF";
+        port_buf[0] = '0';
+        port_buf[1] = 'x';
+        port_buf[2] = hex[(port >> 12) & 0xF];
+        port_buf[3] = hex[(port >> 8)  & 0xF];
+        port_buf[4] = hex[(port >> 4)  & 0xF];
+        port_buf[5] = hex[port & 0xF];
+        port_buf[6] = 0;
+
+        drv_log("Attached %s (%s) to ISA device '%s' (port %s)\n",
+                mod->name, type_str,
+                hw_dev->name ? hw_dev->name : "?",
+                port_buf);
+    } else if (hw_dev->bus == BUS_PCI) {
+        drv_log("Attached %s (%s) to PCI %d:%d.%d (vendor=0x%x device=0x%x, id=%d)\n",
+                mod->name, type_str,
+                hw_dev->pci.bus, hw_dev->pci.device, hw_dev->pci.function,
+                hw_dev->pci.vendor_id, hw_dev->pci.device_id, hw_dev->id);
+    } else {
+        drv_log("Attached %s (%s) to device %d\n", mod->name, type_str, hw_dev->id);
+    }
     return 0;
 }
 
@@ -965,6 +1128,7 @@ void drvman_autoprobe(void) {
             
             if (mod->state == DRV_STATE_FAILED) continue;
             if (mod->active) continue;
+            if (mod->bus != DRV_BUS_PCI) continue;
             
             int match = 1;
             
@@ -990,6 +1154,44 @@ void drvman_autoprobe(void) {
                 
                 if (drv_watchdog_triggered()) {
                     drv_error("Driver %s probe timed out!\n", mod->name);
+                    mod->state = DRV_STATE_FAILED;
+                    continue;
+                }
+                
+                if (result == 0) {
+                    if (drvman_attach_driver(mod, hw) == 0) {
+                        attached_count++;
+                        break;
+                    }
+                }
+            }
+        }
+        hw = hw->next;
+    }
+    
+    hw = scanner_get_device_list();
+    while (hw) {
+        if (hw->bus != BUS_ISA) {
+            hw = hw->next;
+            continue;
+        }
+        
+        for (uint32_t i = 0; i < module_count; i++) {
+            driver_module_t* mod = modules[i];
+            
+            if (mod->state == DRV_STATE_FAILED) continue;
+            if (mod->active) continue;
+            if (mod->bus != DRV_BUS_ISA) continue;
+            if (mod->match_type == DEV_UNKNOWN) continue;
+            if (mod->match_type != hw->type) continue;
+            
+            if (mod->probe) {
+                drv_watchdog_start(1000);
+                int result = mod->probe(mod, hw);
+                drv_watchdog_stop();
+                
+                if (drv_watchdog_triggered()) {
+                    drv_error("Driver %s probe timed out on ISA!\n", mod->name);
                     mod->state = DRV_STATE_FAILED;
                     continue;
                 }
@@ -1054,6 +1256,11 @@ int drvman_unload(const char* name) {
             }
             
             if (mod->active) {
+                if (mod->type == DRV_TYPE_AUDIO && audio_drv) {
+                    audio_unregister_device(audio_drv);
+                    audio_drv = NULL;
+                    drvman.audio_available = 0;
+                }
                 if (mod->detach) mod->detach(mod);
                 mod->active = 0;
                 mod->state = DRV_STATE_UNLOADED;
@@ -1228,6 +1435,7 @@ drvman_api_t drvman = {
     .input_available = 0,
     
     .audio_play = drvman_audio_play,
+    .audio_play_ex = drvman_audio_play_ex,
     .audio_stop = drvman_audio_stop,
     .audio_set_volume = drvman_audio_set_volume,
     .audio_available = 0,
@@ -1244,6 +1452,10 @@ drvman_api_t drvman = {
     
     .register_notify_callback = drvman_register_notify_callback,
     .unregister_notify_callback = drvman_unregister_notify_callback,
+
+    .time_get = drvman_time_get,
+    .time_set = drvman_time_set,
+    .time_available = drvman_time_available,
 };
 
 void drvman_init(void) {

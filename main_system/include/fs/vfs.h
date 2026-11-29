@@ -2,6 +2,7 @@
 #define VFS_H
 
 #include <stdint.h>
+#include <stddef.h>
 #include "drivers/disk.h"
 
 #define FS_FILE        0x01
@@ -11,7 +12,7 @@
 #define FS_PIPE        0x05
 #define FS_SYMLINK     0x06
 #define FS_MOUNTPOINT  0x07
-
+#define FS_SOCKET      0x08
 #define FS_IRUSR        0x0100
 #define FS_IWUSR        0x0080
 #define FS_IXUSR        0x0040
@@ -21,6 +22,9 @@
 #define FS_IROTH        0x0004
 #define FS_IWOTH        0x0002
 #define FS_IXOTH        0x0001
+#define FS_ISUID        0x0800
+#define FS_ISGID        0x0400
+#define FS_ISVTX        0x0200
 
 #define FS_O_RDONLY     0x0001
 #define FS_O_WRONLY     0x0002
@@ -36,6 +40,27 @@ struct vfs_dirent {
     uint8_t  d_namelen;
     char     d_name[256];
 };
+
+typedef struct {
+    char     mountpoint[128];
+    char     device[32];
+    char     fstype[16];
+    uint32_t disk_id;
+    uint8_t  is_root;
+    uint8_t  _pad[3];
+} mount_info_t;
+
+typedef struct {
+    char     mountpoint[128];
+    char     fstype[16];
+    uint32_t blocksize;
+    uint32_t blocks;
+    uint32_t inodes;
+    uint32_t free_blocks;
+    uint32_t free_inodes;
+    uint8_t  valid;
+    uint8_t  _pad[3];
+} vfs_sb_info_t;
 
 struct vfs_inode;
 struct vfs_file;
@@ -65,6 +90,9 @@ typedef struct vfs_superblock_operations {
     int (*read_inode)(struct vfs_superblock* sb, uint32_t ino, struct vfs_inode** inode);
     int (*write_inode)(struct vfs_superblock* sb, struct vfs_inode* inode);
     int (*sync)(struct vfs_superblock* sb);
+    void (*put_super)(struct vfs_superblock* sb);
+    int (*get_label)(struct vfs_superblock* sb, char* buf, size_t size);
+    int (*set_label)(struct vfs_superblock* sb, const char* label);
 } vfs_superblock_operations_t;
 
 struct vfs_inode {
@@ -72,6 +100,8 @@ struct vfs_inode {
     uint32_t        i_mode;
     uint32_t        i_uid;
     uint32_t        i_gid;
+    uint16_t        i_perm;
+    uint16_t        _i_perm_pad;
     uint32_t        i_size;
     uint32_t        i_atime;
     uint32_t        i_mtime;
@@ -99,6 +129,7 @@ struct vfs_superblock {
     uint32_t        s_inodes;
     uint32_t        s_free_blocks;
     uint32_t        s_free_inodes;
+    char            s_label[32];
     disk_t*         s_disk;
     void*           private_data;
     struct vfs_inode* s_root;
@@ -119,8 +150,20 @@ int vfs_init(void);
 int vfs_register_fs(vfs_filesystem_t* fs);
 vfs_filesystem_t* vfs_get_fs(const char* name);
 
+void vfs_free_inode(struct vfs_inode* inode);
+
 int vfs_mount(const char* device, const char* mountpoint, const char* fstype);
 int vfs_umount(const char* mountpoint);
+
+int vfs_get_fs_count(void);
+const char* vfs_get_fs_name(int index);
+int vfs_mount_auto_disk(int disk_idx, const char* mountpoint);
+int vfs_mount_volume(int disk_idx, int vol_index, const char* mountpoint, const char* fstype);
+int vfs_mount_disk_volumes(int disk_idx, const char* base_dir);
+int vfs_umount_by_disk(uint32_t disk_id);
+
+int vfs_get_volume_label(const char* path, char* buf, size_t size);
+int vfs_set_volume_label(const char* path, const char* label);
 
 int vfs_open(const char* path, int flags, struct vfs_file** file);
 int vfs_close(struct vfs_file* file);
@@ -145,5 +188,14 @@ void vfs_path_split(const char* path, char* dir, char* name);
 int vfs_path_walk(const char* path, struct vfs_inode* start, struct vfs_inode** result);
 
 int vfs_rename(const char* old_path, const char* new_path);
+
+struct vfs_inode* vfs_find_inode(uint32_t ino);
+int vfs_is_inode_in_use(uint32_t ino, uint32_t exclude_pid);
+
+int vfs_get_mount_info(uint32_t index, mount_info_t* out);
+
+int vfs_get_sb_info(uint32_t index, vfs_sb_info_t* out);
+
+struct vfs_superblock* vfs_get_root_sb(void);
 
 #endif

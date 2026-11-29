@@ -1,0 +1,150 @@
+# PozitronOS language file: Russian
+# Format: key = value
+# Lines starting with # are comments.
+# Fallback: missing keys fall back to en.lang.
+
+# ---- login ----
+login.title = Вход в PozitronOS
+login.username = Имя:
+login.password = Пароль:
+login.button = Войти
+login.verifying = Проверка...
+login.locked = Заблокировано
+login.err.user_not_found = Пользователь не найден
+login.err.wrong_password = Неверный пароль
+login.err.locked = Учётная запись заблокирована
+login.err.generic = Ошибка входа
+login.err.empty_username = Введите имя пользователя
+login.err.attempts_locked = Учётная запись заблокирована
+login.hint_fmt = Подсказка: %s
+
+# ---- setup ----
+setup.title = Установка PozitronOS
+setup.welcome_title = Добро пожаловать в PozitronOS!
+setup.welcome_line1 = Этот мастер поможет настроить вашу систему.
+setup.welcome_line2 = Вы создадите учётную запись пользователя
+setup.welcome_line3 = и настроите базовые параметры системы.
+setup.btn.next = Далее
+setup.btn.back = Назад
+setup.btn.create = Создать
+setup.btn.close = Закрыть
+setup.lang.title = Выбор языка
+setup.lang.line1 = Выберите язык интерфейса системы.
+setup.lang.line2 = Его можно будет изменить позже в настройках.
+setup.lang.label = Язык:
+setup.userinfo.title = Информация о пользователе
+setup.userinfo.pcname = Компьютер:
+setup.userinfo.username = Пользователь:
+setup.userinfo.default_pcname = PozitronPC
+setup.password.title = Установка пароля
+setup.password.line1 = Можно оставить пустым — тогда пароля не будет.
+setup.password.label = Пароль:
+setup.password.confirm = Подтвердить:
+setup.password.hint = Подсказка:
+setup.autologin = Включить автовход (пароль задан не будет)
+setup.passwords_mismatch = Пароли не совпадают!
+setup.confirm.title = Подтверждение настроек
+setup.confirm.review = Проверьте введённые параметры:
+setup.confirm.username_fmt = Имя пользователя: %s
+setup.confirm.pcname_fmt = Имя компьютера: %s
+setup.confirm.password_set = Пароль: [задан]
+setup.confirm.password_none = Пароль: [нет]
+setup.confirm.hint_fmt = Подсказка к паролю: %s
+setup.confirm.hint_none = Подсказка к паролю: [нет]
+setup.confirm.autologin_on = Автовход: включён
+setup.confirm.autologin_off = Автовход: выключен
+setup.progress.title = Настройка системы...
+setup.progress.create_user = Создание учётной записи...
+setup.progress.config_autologin = Настройка автовхода...
+setup.progress.save_config = Сохранение конфигурации...
+setup.progress.complete = Настройка завершена!
+setup.progress.error_create_user = ОШИБКА: Не удалось создать учётную запись!
+setup.progress.status_fmt = %s %d%%
+setup.complete.title = Настройка завершена!
+setup.complete.line1 = Ваша система успешно настроена.
+setup.complete.line2 = Войдите под своим пользователем, чтобы продолжить.
+
+# ---- taskbar ----
+taskbar.start = Пуск
+taskbar.volume = Громкость
+taskbar.volume.no_device = Нет устройства вывода звука
+taskbar.date_time = Дата и время
+taskbar.current_time = Время:
+taskbar.date = Дата:
+
+# ---- shutdown ----
+shutdown.power_options = Завершение работы
+shutdown.select_action = Выберите действие
+shutdown.btn.shutdown = Выключить
+shutdown.btn.reboot = Перезагрузить
+shutdown.btn.return = Вернуться
+shutdown.verification = Подтверждение
+shutdown.confirm_shutdown_1 = Вы действительно хотите
+shutdown.confirm_shutdown_2 = выключить компьютер?
+shutdown.confirm_reboot_1 = Вы действительно хотите
+shutdown.confirm_reboot_2 = перезагрузить компьютер?
+shutdown.btn.yes = Да
+shutdown.btn.no = Нет
+shutdown.preparing_shutdown = Подготовка к выключению
+shutdown.preparing_reboot = Подготовка к перезагрузке
+shutdown.status.wait_apps = Ожидание закрытия приложений...
+shutdown.status.saving = Сохранение сеанса...
+shutdown.status.syncing = Синхронизация ФС...
+shutdown.status.umount_mnt = Отмонтирование ФС...
+shutdown.status.umount_root = Отмонтирование корневой ФС...
+shutdown.status.finalizing = Завершение...
+
+# ---- notifications ----
+notif.details = Подробности уведомления
+notif.source_fmt = Источник: %s
+notif.message_fmt = Сообщение: %s
+notif.level_fmt = Уровень: %s
+notif.info = Информация
+notif.warning = Предупреждение
+notif.error = Ошибка
+notif.btn.close = Закрыть
+
+# ---- window manager ----
+wm.not_responding.title = Приложение не отвечает
+wm.not_responding.line1 = Приложение не отвечает.
+wm.not_responding.line2 = Подождать или закрыть его?
+wm.btn.wait = Подождать
+wm.btn.close = Закрыть
+
+# ---- installer ----
+installer.title = Установщик PozitronOS
+installer.welcome_title = Установка PozitronOS
+installer.welcome_line1 = Этот мастер установит PozitronOS на ваш компьютер.
+installer.welcome_line2 = Убедитесь, что данные сохранены, прежде чем продолжить.
+installer.btn.install = Установить
+installer.btn.back = Назад
+installer.select_disk = Выберите целевой диск
+installer.no_disks = Жёсткие диски не найдены!
+installer.no_disks_line2 = Проверьте оборудование и попробуйте снова.
+installer.selected_fmt = Выбран: Диск %d (%d МБ) - ОК
+installer.selected_too_small_fmt = Выбран: Диск %d (%d МБ) - СЛИШКОМ МАЛ!
+installer.too_small = ОШИБКА: Диск слишком мал!
+installer.installing = Установка PozitronOS...
+installer.preparing = Подготовка...
+installer.writing_fmt = Запись: %d%%
+installer.complete_title = Система успешно установлена!
+installer.restart_in_fmt = Компьютер перезагрузится через %d секунд
+installer.restart_in_1 = Компьютер перезагрузится через 1 секунду
+installer.btn.restart_now = Перезагрузка
+installer.btn.shutdown_now = Выключить
+installer.disk_ata_slow = ATA-диск
+installer.disk_ata_slow_msg = Режим ATA PIO медленнее. Установка может занять несколько минут.
+installer.lang.title = Выбор языка
+installer.lang.line1 = Выберите язык установщика.
+installer.lang.line2 = После установки вы сможете перевыбрать язык интерфейса.
+installer.lang.label = Язык:
+
+# ---- start menu ----
+start_menu.empty = Меню «Пуск» пусто
+
+# ---- common ----
+common.ok = ОК
+common.cancel = Отмена
+common.close = Закрыть
+common.yes = Да
+common.no = Нет

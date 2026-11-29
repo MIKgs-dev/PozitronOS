@@ -1,425 +1,631 @@
 #include "drivers/keyboard.h"
+#include "drivers/mouse.h"
 #include "drivers/ports.h"
 #include "drivers/vga.h"
 #include "drivers/pic.h"
 #include "drivers/serial.h"
 #include "core/event.h"
 #include "kernel/task.h"
+#include "kernel/keymap.h"
+#include "gui/gui.h"
+#include "drivers/timer.h"
 #include <stddef.h>
+#include <stdint.h>
 
 static keyboard_state_t kbd_state = {0};
 static uint8_t keyboard_ready = 0;
+static uint8_t ps2_kbd_present = 1;
+static uint8_t usb_kbd_present = 0;
+static uint32_t last_ps2_reinit_ms = 0;
+static uint32_t last_leds_update_ms = 0;
 
 #define KEYBOARD_QUEUE_SIZE 64
-
 static keyboard_event_t keyboard_queue[KEYBOARD_QUEUE_SIZE];
 static uint32_t keyboard_queue_head = 0;
 static uint32_t keyboard_queue_tail = 0;
 static uint32_t keyboard_queue_count = 0;
 
-void keyboard_queue_push(uint8_t scancode, uint8_t ascii, uint8_t modifiers) {
+static uint8_t kbd_extended = 0;
+static uint8_t layout_switch_pending = 0;
+static volatile uint8_t layout_overlay_active = 0;
+static volatile int overlay_target_idx = -1;
+static volatile uint32_t layout_overlay_timestamp_ms = 0;
+
+static volatile uint8_t pending_layout_toggle = 0;
+static volatile uint8_t pending_leds_update = 0;
+static volatile uint8_t pending_layout_commit = 0;
+static volatile uint8_t pending_start_menu = 0;
+static volatile uint8_t pending_ps2_reinit = 0;
+static volatile uint8_t expecting_ps2_ack = 0;
+
+static uint32_t irq_save(void) {
+    uint32_t flags = 0;
+    asm volatile("pushfl; popl %0; cli" : "=r"(flags) :: "memory");
+    return flags;
+}
+
+static void irq_restore(uint32_t flags) {
+    asm volatile("pushl %0; popfl" :: "r"(flags) : "memory", "cc");
+}
+
+void keyboard_queue_push(uint8_t scancode, uint32_t codepoint, uint8_t modifiers) {
+    uint32_t flags = irq_save();
     if (keyboard_queue_count >= KEYBOARD_QUEUE_SIZE) {
         keyboard_queue_head = (keyboard_queue_head + 1) % KEYBOARD_QUEUE_SIZE;
         keyboard_queue_count--;
     }
-    
     keyboard_queue[keyboard_queue_tail].scancode = scancode;
-    keyboard_queue[keyboard_queue_tail].ascii = ascii;
+    keyboard_queue[keyboard_queue_tail].codepoint = codepoint;
     keyboard_queue[keyboard_queue_tail].modifiers = modifiers;
     keyboard_queue_tail = (keyboard_queue_tail + 1) % KEYBOARD_QUEUE_SIZE;
     keyboard_queue_count++;
+    irq_restore(flags);
 }
 
 int keyboard_queue_pop(keyboard_event_t* event) {
-    asm volatile("cli");
-    
+    if (!event) return 0;
+    uint32_t flags = irq_save();
     if (keyboard_queue_count == 0) {
-        asm volatile("sti");
+        irq_restore(flags);
         return 0;
     }
-    
     *event = keyboard_queue[keyboard_queue_head];
     keyboard_queue_head = (keyboard_queue_head + 1) % KEYBOARD_QUEUE_SIZE;
     keyboard_queue_count--;
-    
-    asm volatile("sti");
+    irq_restore(flags);
     return 1;
 }
 
 int keyboard_queue_available(void) {
-    return keyboard_queue_count;
+    uint32_t flags = irq_save();
+    int cnt = (int)keyboard_queue_count;
+    irq_restore(flags);
+    return cnt;
 }
 
 void keyboard_queue_clear(void) {
+    uint32_t flags = irq_save();
     keyboard_queue_head = 0;
     keyboard_queue_tail = 0;
     keyboard_queue_count = 0;
+    irq_restore(flags);
 }
 
-// Скан-коды клавиш (PC/AT)
 #define SCAN_ESC        0x01
-#define SCAN_1          0x02
-#define SCAN_2          0x03
-#define SCAN_3          0x04
-#define SCAN_4          0x05
-#define SCAN_5          0x06
-#define SCAN_6          0x07
-#define SCAN_7          0x08
-#define SCAN_8          0x09
-#define SCAN_9          0x0A
-#define SCAN_0          0x0B
-#define SCAN_MINUS      0x0C
-#define SCAN_EQUAL      0x0D
 #define SCAN_BACKSPACE  0x0E
 #define SCAN_TAB        0x0F
-#define SCAN_Q          0x10
-#define SCAN_W          0x11
-#define SCAN_E          0x12
-#define SCAN_R          0x13
-#define SCAN_T          0x14
-#define SCAN_Y          0x15
-#define SCAN_U          0x16
-#define SCAN_I          0x17
-#define SCAN_O          0x18
-#define SCAN_P          0x19
-#define SCAN_LBRACKET   0x1A
-#define SCAN_RBRACKET   0x1B
 #define SCAN_ENTER      0x1C
 #define SCAN_LCTRL      0x1D
-#define SCAN_A          0x1E
-#define SCAN_S          0x1F
-#define SCAN_D          0x20
-#define SCAN_F          0x21
-#define SCAN_G          0x22
-#define SCAN_H          0x23
-#define SCAN_J          0x24
-#define SCAN_K          0x25
-#define SCAN_L          0x26
-#define SCAN_SEMICOLON  0x27
-#define SCAN_QUOTE      0x28
-#define SCAN_BACKTICK   0x29
 #define SCAN_LSHIFT     0x2A
-#define SCAN_BACKSLASH  0x2B
-#define SCAN_Z          0x2C
-#define SCAN_X          0x2D
-#define SCAN_C          0x2E
-#define SCAN_V          0x2F
-#define SCAN_B          0x30
-#define SCAN_N          0x31
-#define SCAN_M          0x32
-#define SCAN_COMMA      0x33
-#define SCAN_DOT        0x34
-#define SCAN_SLASH      0x35
 #define SCAN_RSHIFT     0x36
-#define SCAN_KP_STAR    0x37
 #define SCAN_LALT       0x38
-#define SCAN_SPACE      0x39
 #define SCAN_CAPSLOCK   0x3A
-#define SCAN_F1         0x3B
-#define SCAN_F2         0x3C
-#define SCAN_F3         0x3D
-#define SCAN_F4         0x3E
-#define SCAN_F5         0x3F
-#define SCAN_F6         0x40
-#define SCAN_F7         0x41
-#define SCAN_F8         0x42
-#define SCAN_F9         0x43
-#define SCAN_F10        0x44
+#define SCAN_SPACE      0x39
 #define SCAN_NUMLOCK    0x45
 #define SCAN_SCROLLLOCK 0x46
-#define SCAN_HOME       0x47
-#define SCAN_KP_7       0x47
-#define SCAN_UP         0x48
-#define SCAN_KP_8       0x48
-#define SCAN_PAGEUP     0x49
-#define SCAN_KP_9       0x49
-#define SCAN_KP_MINUS   0x4A
-#define SCAN_LEFT       0x4B
-#define SCAN_KP_4       0x4B
-#define SCAN_KP_5       0x4C
-#define SCAN_RIGHT      0x4D
-#define SCAN_KP_6       0x4D
-#define SCAN_KP_PLUS    0x4E
-#define SCAN_END        0x4F
-#define SCAN_KP_1       0x4F
-#define SCAN_DOWN       0x50
-#define SCAN_KP_2       0x50
-#define SCAN_PAGEDOWN   0x51
-#define SCAN_KP_3       0x51
-#define SCAN_INSERT     0x52
-#define SCAN_KP_0       0x52
-#define SCAN_DELETE     0x53
-#define SCAN_KP_DOT     0x53
-#define SCAN_F11        0x57
-#define SCAN_F12        0x58
-
-static const uint8_t scancode_to_ascii[128] = {
-    0,      0,      '1',    '2',    '3',    '4',    '5',    '6',    // 0-7
-    '7',    '8',    '9',    '0',    '-',    '=',    '\b',   '\t',   // 8-15
-    'q',    'w',    'e',    'r',    't',    'y',    'u',    'i',    // 16-23
-    'o',    'p',    '[',    ']',    '\n',   0,      'a',    's',    // 24-31
-    'd',    'f',    'g',    'h',    'j',    'k',    'l',    ';',    // 32-39
-    '\'',   '`',    0,      '\\',   'z',    'x',    'c',    'v',    // 40-47
-    'b',    'n',    'm',    ',',    '.',    '/',    0,      '*',    // 48-55
-    0,      ' ',    0,      0,      0,      0,      0,      0,      // 56-63
-    0,      0,      0,      0,      0,      0,      0,      '7',    // 64-71
-    '8',    '9',    '-',    '4',    '5',    '6',    '+',    '1',    // 72-79
-    '2',    '3',    '0',    '.',    0,      0,      0,      0,      // 80-87
-    0,      0,      0,      0,      0,      0,      0,      0,      // 88-95
-    0,      0,      0,      0,      0,      0,      0,      0,      // 96-103
-    0,      0,      0,      0,      0,      0,      0,      0,      // 104-111
-    0,      0,      0,      0,      0,      0,      0,      0,      // 112-119
-    0,      0,      0,      0,      0,      0,      0,      0       // 120-127
-};
-
-static const uint8_t scancode_to_ascii_shift[128] = {
-    0,      0,      '!',    '@',    '#',    '$',    '%',    '^',    // 0-7
-    '&',    '*',    '(',    ')',    '_',    '+',    '\b',   '\t',   // 8-15
-    'Q',    'W',    'E',    'R',    'T',    'Y',    'U',    'I',    // 16-23
-    'O',    'P',    '{',    '}',    '\n',   0,      'A',    'S',    // 24-31
-    'D',    'F',    'G',    'H',    'j',    'K',    'L',    ':',    // 32-39
-    '"',    '~',    0,      '|',    'Z',    'X',    'C',    'V',    // 40-47
-    'B',    'N',    'M',    '<',    '>',    '?',    0,      '*',    // 48-55
-    0,      ' ',    0,      0,      0,      0,      0,      0,      // 56-63
-    0,      0,      0,      0,      0,      0,      0,      '7',    // 64-71
-    '8',    '9',    '-',    '4',    '5',    '6',    '+',    '1',    // 72-79
-    '2',    '3',    '0',    '.',    0,      0,      0,      0,      // 80-87
-    0,      0,      0,      0,      0,      0,      0,      0,      // 88-95
-    0,      0,      0,      0,      0,      0,      0,      0,      // 96-103
-    0,      0,      0,      0,      0,      0,      0,      0,      // 104-111
-    0,      0,      0,      0,      0,      0,      0,      0,      // 112-119
-    0,      0,      0,      0,      0,      0,      0,      0       // 120-127
-};
-
-void keyboard_init(void) {
-    serial_puts("[KEYBOARD] Initializing...\n");
-    
-    irq_install_handler(1, keyboard_handler);
-    
-    kbd_state.shift = 0;
-    kbd_state.ctrl = 0;
-    kbd_state.alt = 0;
-    kbd_state.caps = 0;
-    kbd_state.numlock = 1;
-    kbd_state.scrolllock = 0;
-    keyboard_ready = 1;
-    
-    keyboard_queue_head = 0;
-    keyboard_queue_tail = 0;
-    keyboard_queue_count = 0;
-    
-    serial_puts("[KEYBOARD] Initialized\n");
-}
-
-static int is_printable(uint8_t scancode) {
-    if (scancode >= 0x47 && scancode <= 0x53) return 0;
-    if (scancode >= 0x3B && scancode <= 0x44) return 0;
-    if (scancode == SCAN_ESC) return 0;
-    if (scancode == SCAN_BACKSPACE) return 0;
-    if (scancode == SCAN_ENTER) return 0;
-    if (scancode == SCAN_TAB) return 0;
-    if (scancode == SCAN_LCTRL || scancode == SCAN_LALT) return 0;
-    if (scancode == SCAN_LSHIFT || scancode == SCAN_RSHIFT) return 0;
-    if (scancode == SCAN_CAPSLOCK || scancode == SCAN_NUMLOCK) return 0;
-    if (scancode == SCAN_SCROLLLOCK) return 0;
-    if (scancode >= 0x54) return 0;
-    
-    return 1;
-}
+#define SCAN_LWIN       0x5B
+#define SCAN_RWIN       0x5C
 
 static void keyboard_wait_write(void) {
     uint32_t timeout = 100000;
     while (--timeout) {
-        if (!(inb(KEYBOARD_STATUS_PORT) & 0x02)) {
-            return;
-        }
+        if (!(inb(KEYBOARD_STATUS_PORT) & 0x02)) return;
         asm volatile("pause");
     }
-    serial_puts("[KBD] Timeout waiting for write\n");
 }
 
-static uint8_t keyboard_wait_read(void) {
-    uint32_t timeout = 100000;
-    while (--timeout) {
-        if (inb(KEYBOARD_STATUS_PORT) & 0x01) {
-            return inb(KEYBOARD_DATA_PORT);
-        }
+static uint8_t keyboard_wait_read_timeout(uint32_t ms) {
+    if (ms == 0) ms = 1;
+    uint32_t start = timer_get_ticks();
+    uint32_t timeout_ticks = (ms + 9) / 10;
+    if (timeout_ticks == 0) timeout_ticks = 1;
+
+    while ((timer_get_ticks() - start) <= timeout_ticks) {
+        uint8_t st = inb(KEYBOARD_STATUS_PORT);
+        if (st & 0x01) return inb(KEYBOARD_DATA_PORT);
         asm volatile("pause");
     }
-    serial_puts("[KBD] Timeout waiting for read\n");
     return 0;
 }
 
-static void keyboard_update_leds(void) {
-    serial_puts("[KBD] Updating LEDs: Caps=");
-    serial_puts_num(kbd_state.caps);
-    serial_puts(" Num=");
-    serial_puts_num(kbd_state.numlock);
-    serial_puts(" Scroll=");
-    serial_puts_num(kbd_state.scrolllock);
-    serial_puts("\n");
+static void keyboard_drain_output(void) {
+    for (int i = 0; i < 32; i++) {
+        uint8_t st = inb(KEYBOARD_STATUS_PORT);
+        if (!(st & 0x01)) break;
+        inb(KEYBOARD_DATA_PORT);
+    }
+}
 
-    keyboard_wait_write();
-    outb(KEYBOARD_DATA_PORT, 0xED);
-    
-    uint8_t ack = keyboard_wait_read();
-    if (ack != 0xFA) {
-        serial_puts("[KBD] LED command failed (no ACK). Response: 0x");
-        serial_puts_num_hex(ack);
-        serial_puts("\n");
+static void keyboard_update_leds(void) {
+    if (!ps2_kbd_present) return;
+
+    uint32_t now = timer_get_ticks_ms();
+    if ((now - last_leds_update_ms) < 40) {
+        pending_leds_update = 1;
         return;
     }
-    
+    last_leds_update_ms = now;
+
     uint8_t led_byte = 0;
+    uint32_t flags = irq_save();
     if (kbd_state.scrolllock) led_byte |= 1;
     if (kbd_state.numlock)     led_byte |= 2;
     if (kbd_state.caps)        led_byte |= 4;
-    
+    expecting_ps2_ack = 1;
+    irq_restore(flags);
+
+    keyboard_wait_write();
+    outb(KEYBOARD_DATA_PORT, 0xED);
+    keyboard_wait_read_timeout(15);
+
     keyboard_wait_write();
     outb(KEYBOARD_DATA_PORT, led_byte);
-    
-    ack = keyboard_wait_read();
-    if (ack != 0xFA) {
-        serial_puts("[KBD] LED data command failed (no ACK). Response: 0x");
-        serial_puts_num_hex(ack);
-        serial_puts("\n");
-    }
+    keyboard_wait_read_timeout(15);
+
+    flags = irq_save();
+    expecting_ps2_ack = 0;
+    irq_restore(flags);
+}
+
+static void keyboard_reinit_ps2_device(void) {
+    uint32_t now = timer_get_ticks_ms();
+    if ((now - last_ps2_reinit_ms) < 250) return;
+    last_ps2_reinit_ms = now;
+
+    uint32_t flags = irq_save();
+    kbd_extended = 0;
+    ps2_kbd_present = 1;
+    expecting_ps2_ack = 1;
+    irq_restore(flags);
+
+    keyboard_wait_write();
+    outb(KEYBOARD_STATUS_PORT, 0xAE);
+
     keyboard_wait_write();
     outb(KEYBOARD_DATA_PORT, 0xF4);
-    keyboard_wait_read();
+    keyboard_wait_read_timeout(20);
+
+    flags = irq_save();
+    expecting_ps2_ack = 0;
+    irq_restore(flags);
+
+    keyboard_update_leds();
+}
+
+static uint8_t scancode_is_printable(uint8_t key) {
+    if (key >= 0x47 && key <= 0x53) {
+        if (key == 0x4A || key == 0x4E) return 1;
+        return kbd_state.numlock ? 1 : 0;
+    }
+    if (key >= 0x3B && key <= 0x44) return 0;
+    if (key == SCAN_ESC) return 0;
+    if (key == SCAN_BACKSPACE) return 0;
+    if (key == SCAN_ENTER) return 0;
+    if (key == SCAN_TAB) return 0;
+    if (key == SCAN_LCTRL || key == SCAN_LALT) return 0;
+    if (key == SCAN_LSHIFT || key == SCAN_RSHIFT) return 0;
+    if (key == SCAN_CAPSLOCK || key == SCAN_NUMLOCK) return 0;
+    if (key == SCAN_SCROLLLOCK) return 0;
+    if (key == SCAN_LWIN || key == SCAN_RWIN) return 0;
+    if (key >= 0x54) return 0;
+    return 1;
+}
+
+static uint32_t kbd_toggle_case(uint32_t cp) {
+    if (cp >= 0x41 && cp <= 0x5A) return cp + 0x20;
+    if (cp >= 0x61 && cp <= 0x7A) return cp - 0x20;
+    if (cp >= 0x410 && cp <= 0x42F) return cp + 0x20;
+    if (cp >= 0x430 && cp <= 0x44F) return cp - 0x20;
+    if (cp == 0x401) return 0x451;
+    if (cp == 0x451) return 0x401;
+    if (cp >= 0x391 && cp <= 0x3A9) return cp + 0x20;
+    if (cp >= 0x3B1 && cp <= 0x3C9) return cp - 0x20;
+    return cp;
+}
+
+static void post_layout_change(int shown) {
+    event_t ev;
+    ev.type = EVENT_LAYOUT_CHANGE;
+    ev.timestamp = 0;
+    ev.data1 = (uint32_t)shown;
+    ev.data2 = 0;
+    ev.layout.from_code[0] = '\0';
+    ev.layout.to_code[0] = '\0';
+    event_post(ev);
+}
+
+int keyboard_overlay_active(void) {
+    uint32_t flags = irq_save();
+    int active = (int)layout_overlay_active;
+    irq_restore(flags);
+    return active;
+}
+
+int keyboard_overlay_selected_index(void) {
+    uint32_t flags = irq_save();
+    int idx = layout_overlay_active ? overlay_target_idx : -1;
+    irq_restore(flags);
+    return idx;
+}
+
+int keyboard_overlay_list(char out[][KEYMAP_CODE_LEN], int max) {
+    if (!out || max <= 0) return 0;
+    keymap_info_t list[KEYMAP_MAX_ACTIVE];
+    int n = keymap_get_cached(list, KEYMAP_MAX_ACTIVE);
+    for (int i = 0; i < n && i < max; i++) {
+        int k = 0;
+        while (list[i].code[k] && k < KEYMAP_CODE_LEN - 1) { out[i][k] = list[i].code[k]; k++; }
+        out[i][k] = '\0';
+    }
+    return n;
+}
+
+static void keyboard_commit_overlay(void) {
+    keymap_info_t list[KEYMAP_MAX_ACTIVE];
+    int n = keymap_get_cached(list, KEYMAP_MAX_ACTIVE);
+
+    uint32_t flags = irq_save();
+    int target = overlay_target_idx;
+    overlay_target_idx = -1;
+    layout_overlay_active = 0;
+    layout_overlay_timestamp_ms = 0;
+    kbd_state.super = 0;
+    pending_start_menu = 0;
+    pending_layout_commit = 0;
+    irq_restore(flags);
+
+    if (target >= 0 && target < n) {
+        const char* chosen = list[target].code;
+        if (chosen && chosen[0]) {
+            int rc = keymap_load(chosen);
+            serial_puts("[KBD] commit layout: ");
+            serial_puts(chosen);
+            serial_puts(rc == 0 ? " (OK)\n" : " (FAIL)\n");
+        }
+    }
+
+    post_layout_change(0);
+}
+
+static void step_overlay_selection_in_memory(void) {
+    keymap_info_t list[KEYMAP_MAX_ACTIVE];
+    int n = keymap_get_cached(list, KEYMAP_MAX_ACTIVE);
+    if (n < 2) return;
+
+    uint32_t now = timer_get_ticks_ms();
+    uint32_t flags = irq_save();
+    int idx = overlay_target_idx;
+    if (idx < 0 || idx >= n) {
+        const char* cur = keymap_get_active_code();
+        idx = 0;
+        for (int i = 0; i < n; i++) {
+            int same = 1;
+            for (int j = 0; list[i].code[j] || cur[j]; j++) {
+                if (list[i].code[j] != cur[j]) { same = 0; break; }
+            }
+            if (same) { idx = i; break; }
+        }
+    }
+
+    idx = (idx + 1) % n;
+    overlay_target_idx = idx;
+    layout_overlay_active = 1;
+    layout_overlay_timestamp_ms = now;
+    uint8_t super_held = kbd_state.super;
+    if (!super_held) {
+        pending_layout_commit = 1;
+    }
+    irq_restore(flags);
+
+    post_layout_change(1);
+}
+
+void keyboard_toggle_layout(void) {
+    if (keymap_next() != 0) return;
+    post_layout_change(0);
+}
+
+void keyboard_reload_keymap(void) {
+    keymap_refresh_cache();
+    serial_puts("[KBD] reload keymap cache\n");
+}
+
+static void keyboard_dispatch_scancode(uint8_t scancode, uint8_t from_ps2) {
+    if (from_ps2) {
+        ps2_kbd_present = 1;
+        if (expecting_ps2_ack && (scancode == 0xFA || scancode == 0xFE || scancode == 0xEE)) {
+            return;
+        }
+        /* 0xAA is also SCAN_LSHIFT | 0x80 (Left Shift release); only treat as BAT when not in extended sequence */
+        if (!kbd_extended && (scancode == 0xFC || scancode == 0xFD)) {
+            kbd_extended = 0;
+            pending_ps2_reinit = 1;
+            return;
+        }
+    }
+
+    if (!expecting_ps2_ack && (scancode == 0xFA || scancode == 0xFE || scancode == 0xEE)) {
+        return;
+    }
+
+    if (scancode == 0xE0) { kbd_extended = 1; return; }
+    if (scancode == 0xE1) { kbd_extended = 0; return; }
+
+    uint8_t is_extended = kbd_extended;
+    kbd_extended = 0;
+
+    uint8_t key = scancode & 0x7F;
+    uint8_t released = scancode & 0x80;
+
+    int swallow_codepoint = 0;
+
+    if (!released) {
+        if (is_extended && key == SCAN_LALT) {
+            kbd_state.altgr = 1;
+            layout_switch_pending = 0;
+        } else if (!is_extended && key == SCAN_LALT) {
+            kbd_state.alt = 1;
+            layout_switch_pending = 0;
+        } else if (is_extended && (key == SCAN_LWIN || key == SCAN_RWIN)) {
+            kbd_state.super = 1;
+            layout_switch_pending = 0;
+        } else if (key == SCAN_LSHIFT || key == SCAN_RSHIFT) {
+            kbd_state.shift = 1;
+            layout_switch_pending = 0;
+        } else if (key == SCAN_LCTRL) {
+            kbd_state.ctrl = 1;
+            layout_switch_pending = 0;
+        } else if (key == SCAN_CAPSLOCK) {
+            kbd_state.caps = !kbd_state.caps;
+            pending_leds_update = 1;
+        } else if (key == SCAN_NUMLOCK) {
+            kbd_state.numlock = !kbd_state.numlock;
+            pending_leds_update = 1;
+        } else if (key == SCAN_SCROLLLOCK) {
+            kbd_state.scrolllock = !kbd_state.scrolllock;
+            pending_leds_update = 1;
+        } else if (key == SCAN_SPACE && kbd_state.super) {
+            pending_layout_toggle = 1;
+            layout_switch_pending = 1;
+            swallow_codepoint = 1;
+        } else {
+            layout_switch_pending = 0;
+        }
+    } else {
+        if (is_extended && key == SCAN_LALT) {
+            kbd_state.altgr = 0;
+        } else if (!is_extended && key == SCAN_LALT) {
+            kbd_state.alt = 0;
+        } else if (is_extended && (key == SCAN_LWIN || key == SCAN_RWIN)) {
+            kbd_state.super = 0;
+            if (!layout_overlay_active && !layout_switch_pending && !pending_layout_toggle) {
+                pending_start_menu = 1;
+            }
+            layout_switch_pending = 0;
+        } else if (key == SCAN_LSHIFT || key == SCAN_RSHIFT) {
+            kbd_state.shift = 0;
+        } else if (key == SCAN_LCTRL) {
+            kbd_state.ctrl = 0;
+        }
+
+        if ((layout_overlay_active || pending_layout_toggle) && !kbd_state.super) {
+            layout_switch_pending = 0;
+            pending_layout_commit = 1;
+        }
+    }
+
+    uint32_t codepoint = 0;
+
+    if (!released && !is_extended && !swallow_codepoint) {
+        if (scancode_is_printable(key) && key < 128) {
+            const keymap_t* km = keymap_get_active();
+            if (km) {
+                int level = 0;
+                if (kbd_state.shift) level |= 1;
+                if (kbd_state.altgr) level |= 2;
+                codepoint = km->map[key][level].codepoint;
+                if (codepoint && kbd_state.caps) codepoint = kbd_toggle_case(codepoint);
+            }
+        } else if (key == SCAN_ENTER) {
+            codepoint = '\n';
+        } else if (key == SCAN_TAB) {
+            codepoint = '\t';
+        } else if (key == SCAN_BACKSPACE) {
+            codepoint = 0x08;
+        }
+    }
+
+    uint8_t mods = (kbd_state.shift ? POZ_MOD_SHIFT : 0) |
+                   (kbd_state.ctrl  ? POZ_MOD_CTRL  : 0) |
+                   (kbd_state.alt   ? POZ_MOD_ALT   : 0) |
+                   (kbd_state.altgr ? POZ_MOD_ALTGR : 0) |
+                   (kbd_state.super ? POZ_MOD_SUPER : 0) |
+                   (kbd_state.caps  ? POZ_MOD_CAPS  : 0) |
+                   (kbd_state.numlock ? POZ_MOD_NUM : 0) |
+                   (kbd_state.scrolllock ? POZ_MOD_SCROLL : 0);
+
+    event_t event;
+    event.type = released ? EVENT_KEY_RELEASE : EVENT_KEY_PRESS;
+    event.data1 = key;
+    event.data2 = mods;
+    event.timestamp = 0;
+    event.key.scancode = key;
+    event.key.codepoint = codepoint;
+    event.key.modifiers = mods;
+
+    event_post(event);
+
+    if (!released && (codepoint >= 0x20 || codepoint == 0x08 || codepoint == '\n' || codepoint == '\t')) {
+        event_t text_event;
+        text_event.type = EVENT_TEXT_INPUT;
+        text_event.data1 = codepoint;
+        text_event.data2 = 0;
+        text_event.timestamp = 0;
+        text_event.key.scancode = key;
+        text_event.key.codepoint = codepoint;
+        text_event.key.modifiers = mods;
+        event_post(text_event);
+        keyboard_queue_push(key, codepoint, mods);
+    }
+}
+
+void usb_keyboard_input_scancode(uint8_t scancode) {
+    uint32_t flags = irq_save();
+    usb_kbd_present = 1;
+    keyboard_dispatch_scancode(scancode, 0);
+    irq_restore(flags);
+}
+
+void usb_keyboard_set_connected(uint8_t connected) {
+    uint32_t flags = irq_save();
+    usb_kbd_present = connected ? 1 : 0;
+    irq_restore(flags);
+}
+
+void keyboard_process_pending(void) {
+    uint8_t do_layout = 0;
+    uint8_t do_leds = 0;
+    uint8_t do_commit = 0;
+    uint8_t do_menu = 0;
+    uint8_t do_reinit = 0;
+
+    uint32_t flags = irq_save();
+    if (pending_layout_toggle) { do_layout = 1; pending_layout_toggle = 0; }
+    if (pending_leds_update)   { do_leds = 1;   pending_leds_update = 0; }
+    if (pending_layout_commit) { do_commit = 1; pending_layout_commit = 0; }
+    if (pending_start_menu)    { do_menu = 1;   pending_start_menu = 0; }
+    if (pending_ps2_reinit)    { do_reinit = 1; pending_ps2_reinit = 0; }
+    irq_restore(flags);
+
+    if (do_reinit) keyboard_reinit_ps2_device();
+    if (do_leds) keyboard_update_leds();
+
+    if (do_layout) {
+        step_overlay_selection_in_memory();
+    }
+
+    uint32_t now = timer_get_ticks_ms();
+    flags = irq_save();
+    uint8_t overlay_on = layout_overlay_active;
+    uint32_t overlay_ts = layout_overlay_timestamp_ms;
+    uint8_t super_held = kbd_state.super;
+    if (overlay_on && (!super_held || (overlay_ts > 0 && (now - overlay_ts) > 1500))) {
+        do_commit = 1;
+    }
+    irq_restore(flags);
+
+    if (do_commit && overlay_on) {
+        keyboard_commit_overlay();
+    } else if (do_commit) {
+        flags = irq_save();
+        overlay_target_idx = -1;
+        layout_overlay_active = 0;
+        layout_overlay_timestamp_ms = 0;
+        kbd_state.super = 0;
+        irq_restore(flags);
+    }
+
+    if (do_menu && !keyboard_overlay_active()) start_menu_toggle();
 }
 
 void keyboard_handler(registers_t* regs) {
     (void)regs;
-    
     uint8_t status = inb(KEYBOARD_STATUS_PORT);
-    
-    if (!(status & 0x01)) return;
-    
-    if (status & 0x20) return;
-    
-    uint8_t scancode = inb(KEYBOARD_DATA_PORT);
-    
-    uint8_t key = scancode & 0x7F;
-    uint8_t released = scancode & 0x80;
-    
-    switch (key) {
-        case SCAN_LSHIFT:
-        case SCAN_RSHIFT:
-            kbd_state.shift = !released;
-            break;
-        case SCAN_LCTRL:
-            kbd_state.ctrl = !released;
-            break;
-        case SCAN_LALT:
-            kbd_state.alt = !released;
-            break;
-        case SCAN_CAPSLOCK:
-            if (!released) {
-                kbd_state.caps = !kbd_state.caps;
-                keyboard_update_leds();
-            }
-            break;
-        case SCAN_NUMLOCK:
-            if (!released) {
-                kbd_state.numlock = !kbd_state.numlock;
-                keyboard_update_leds();
-            }
-            break;
-        case SCAN_SCROLLLOCK:
-            if (!released) {
-                kbd_state.scrolllock = !kbd_state.scrolllock;
-                keyboard_update_leds();
-            }
-            break;
+    if (!(status & 0x01)) {
+        pic_send_eoi(1);
+        return;
     }
-    
-    event_t event;
-    event.type = released ? EVENT_KEY_RELEASE : EVENT_KEY_PRESS;
-    event.data1 = key;
-    event.data2 = (kbd_state.shift ? 0x01 : 0) | 
-                  (kbd_state.ctrl ? 0x02 : 0) | 
-                  (kbd_state.alt ? 0x04 : 0);
-    event.key.scancode = key;
-    event.key.modifiers = event.data2;
-    
-    event_post(event);
-    
-    if (!released && is_printable(key)) {
-        uint8_t ascii;
-        
-        if (kbd_state.shift) {
-            ascii = scancode_to_ascii_shift[key];
-        } else {
-            ascii = scancode_to_ascii[key];
-        }
-        
-        if (kbd_state.caps && ascii >= 'a' && ascii <= 'z') {
-            ascii -= 32;
-        } else if (kbd_state.caps && ascii >= 'A' && ascii <= 'Z') {
-            ascii += 32;
-        }
 
-        event.key.ascii = ascii;
-        
-        if (ascii >= 32 && ascii <= 126) {
-            event_t text_event;
-            text_event.type = EVENT_TEXT_INPUT;
-            text_event.data1 = (uint32_t)ascii;
-            text_event.data2 = 0;
-            text_event.key.scancode = key;
-            text_event.key.ascii = ascii;
-            text_event.key.modifiers = event.data2;
-            event_post(text_event);
-            
-            if (!KEY_RELEASED(key) && ascii > 0) {
-                keyboard_queue_push(key, ascii, event.data2);
-            }
-        }
-        
-        if (ascii == '\n') vga_putchar('\n');
-        else if (ascii == '\b') vga_puts("\b \b");
-        else if (ascii >= ' ') vga_putchar(ascii);
+    uint8_t scancode = inb(KEYBOARD_DATA_PORT);
+
+    if (status & 0x20) {
+        mouse_handler(regs);
+        pic_send_eoi(1);
+        return;
     }
-    
-    pic_send_eoi(0);
+
+    keyboard_dispatch_scancode(scancode, 1);
+    pic_send_eoi(1);
+}
+
+void keyboard_init(void) {
+    serial_puts("[KEYBOARD] Initializing...\n");
+    irq_install_handler(1, keyboard_handler);
+    uint32_t flags = irq_save();
+    ps2_kbd_present = 1;
+    usb_kbd_present = 0;
+    kbd_state.shift = 0;
+    kbd_state.ctrl = 0;
+    kbd_state.alt = 0;
+    kbd_state.altgr = 0;
+    kbd_state.super = 0;
+    kbd_state.caps = 0;
+    kbd_state.numlock = 1;
+    kbd_state.scrolllock = 0;
+    kbd_extended = 0;
+    layout_switch_pending = 0;
+    layout_overlay_active = 0;
+    overlay_target_idx = -1;
+    layout_overlay_timestamp_ms = 0;
+    pending_layout_toggle = 0;
+    pending_leds_update = 0;
+    pending_layout_commit = 0;
+    pending_start_menu = 0;
+    pending_ps2_reinit = 0;
+    expecting_ps2_ack = 0;
+    last_ps2_reinit_ms = 0;
+    last_leds_update_ms = 0;
+    keyboard_ready = 1;
+    keyboard_queue_head = 0;
+    keyboard_queue_tail = 0;
+    keyboard_queue_count = 0;
+    irq_restore(flags);
+    keyboard_drain_output();
+    serial_puts("[KEYBOARD] Initialized\n");
 }
 
 char keyboard_scancode_to_char(uint8_t scancode, keyboard_state_t state) {
     if (scancode >= 128) return 0;
-    if (!is_printable(scancode)) return 0;
-    
-    char c = state.shift ? scancode_to_ascii_shift[scancode] : scancode_to_ascii[scancode];
-    
-    if (state.caps) {
-        if (c >= 'a' && c <= 'z') c -= 32;
-        else if (c >= 'A' && c <= 'Z') c += 32;
-    }
-    
-    return c;
+    const keymap_t* km = keymap_get_active();
+    if (!km) return 0;
+    int level = 0;
+    if (state.shift) level |= 1;
+    if (state.altgr) level |= 2;
+    uint32_t cp = km->map[scancode][level].codepoint;
+    if (cp && state.caps) cp = kbd_toggle_case(cp);
+    if (cp < 0x80) return (char)cp;
+    return 0;
 }
 
 int keyboard_get_scancode(void) {
-    while (!(inb(KEYBOARD_STATUS_PORT) & 0x01)) {
-        asm volatile ("pause");
-    }
+    while (!(inb(KEYBOARD_STATUS_PORT) & 0x01)) asm volatile("pause");
     return inb(KEYBOARD_DATA_PORT);
 }
 
 void keyboard_wait_for_key(void) {
     vga_puts("Press any key to continue...");
-    
-    while (inb(KEYBOARD_STATUS_PORT) & 0x01) {
-        inb(KEYBOARD_DATA_PORT);
-    }
-    
+    while (inb(KEYBOARD_STATUS_PORT) & 0x01) inb(KEYBOARD_DATA_PORT);
     while (1) {
         if (inb(KEYBOARD_STATUS_PORT) & 0x01) {
-            uint8_t scancode = inb(KEYBOARD_DATA_PORT);
-            if (!(scancode & 0x80)) break;
+            uint8_t sc = inb(KEYBOARD_DATA_PORT);
+            if (!(sc & 0x80)) break;
         }
-        asm volatile ("hlt");
+        asm volatile("hlt");
     }
-    
     vga_puts("\n");
+}
+
+uint8_t keyboard_get_modifiers(void) {
+    uint32_t flags = irq_save();
+    uint8_t mods = 0;
+    if (kbd_state.shift) mods |= 0x01;
+    if (kbd_state.ctrl)  mods |= 0x02;
+    if (kbd_state.alt)   mods |= 0x04;
+    if (kbd_state.caps)  mods |= 0x08;
+    if (kbd_state.numlock) mods |= 0x10;
+    if (kbd_state.scrolllock) mods |= 0x20;
+    if (kbd_state.super) mods |= 0x40;
+    if (kbd_state.altgr) mods |= 0x80;
+    irq_restore(flags);
+    return mods;
 }

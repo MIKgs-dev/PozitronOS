@@ -3,11 +3,9 @@
 
 #include "../kernel/types.h"
 
-// Регистры CMOS
 #define CMOS_ADDRESS 0x70
 #define CMOS_DATA    0x71
 
-// RTC регистры
 #define CMOS_REG_SECONDS     0x00
 #define CMOS_REG_MINUTES     0x02
 #define CMOS_REG_HOURS       0x04
@@ -20,10 +18,8 @@
 #define CMOS_REG_STATUS_B    0x0B
 #define CMOS_REG_STATUS_C    0x0C
 
-// Флаги статуса
 #define CMOS_UIP 0x80
 
-// Структура времени и даты
 typedef struct {
     uint8_t seconds;
     uint8_t minutes;
@@ -36,9 +32,9 @@ typedef struct {
     uint8_t is_24h;
 } rtc_datetime_t;
 
-// Функции
 void cmos_init(void);
 uint8_t cmos_read_register(uint8_t reg);
+void cmos_write_register(uint8_t reg, uint8_t value);
 void cmos_wait_for_update(void);
 uint8_t cmos_bcd_to_binary(uint8_t bcd);
 void cmos_read_datetime(rtc_datetime_t* datetime);

@@ -13,6 +13,12 @@ void ndelay(uint32_t ns) {
 }
 
 void yield(void) {
+    uint32_t flags;
+    asm volatile("pushf; pop %0" : "=r"(flags));
+    if (!(flags & 0x200)) {
+        asm volatile("pause");
+        return;
+    }
     asm volatile("sti\n\t"
                  "hlt\n\t"
                  "cli");

@@ -4,7 +4,6 @@
 #include "kernel/memory.h"
 #include "lib/string.h"
 
-// ============ ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ============
 static void add_widget_to_window(Window* window, Widget* widget) {
     if (!window || !widget) return;
     
@@ -48,7 +47,6 @@ static void remove_widget_from_window(Window* window, Widget* widget) {
     }
 }
 
-// ============ ФУНКЦИИ ДЛЯ РАБОТЫ С КООРДИНАТАМИ ============
 void wg_update_position(Widget* widget) {
     if (!widget || !widget->parent_window) return;
     
@@ -132,14 +130,12 @@ static Widget* create_widget_base(Window* parent, WidgetType type) {
     return widget;
 }
 
-// ============ УСТАНОВКА ВЫРАВНИВАНИЯ ============
 void wg_set_text_align(Widget* widget, uint8_t align) {
     if (!widget) return;
     widget->text_align = align;
     widget->needs_redraw = 1;
 }
 
-// ============ ВСПОМОГАТЕЛЬНАЯ ФУНКЦИЯ ОБРЕЗКИ ТЕКСТА ============
 static void clip_text_to_widget(char* dest, const char* src, uint32_t max_width, uint32_t* out_width) {
     if (!dest || !src) return;
     
@@ -155,8 +151,6 @@ static void clip_text_to_widget(char* dest, const char* src, uint32_t max_width,
     
     if (out_width) *out_width = len * 8;
 }
-
-// ============ БАЗОВЫЕ ВИДЖЕТЫ ============
 
 Widget* wg_create_button(Window* parent, const char* text,
                         float rel_x, float rel_y, 
@@ -374,7 +368,6 @@ Widget* wg_create_progressbar(Window* parent, float rel_x, float rel_y,
     return widget;
 }
 
-// ============ ПОЛЕ ВВОДА ============
 Widget* wg_create_input(Window* parent, float rel_x, float rel_y,
                        float rel_width, float rel_height, const char* initial_text) {
     if (!parent || !IS_VALID_WINDOW_PTR(parent) || rel_width < 0.1f || rel_height < 0.03f) return NULL;
@@ -400,14 +393,14 @@ Widget* wg_create_input(Window* parent, float rel_x, float rel_y,
     }
     
     if (initial_text) {
-        uint32_t len = gui_strlen(initial_text);
+        uint32_t len = (uint32_t)strlen(initial_text);
         if (len >= input->buffer_size) len = input->buffer_size - 1;
         gui_strncpy(input->buffer, initial_text, len + 1);
     } else {
         input->buffer[0] = '\0';
     }
     
-    input->cursor_pos = gui_strlen(input->buffer);
+    input->cursor_pos = (uint32_t)strlen(input->buffer);
     input->selection_start = input->cursor_pos;
     input->selection_end = input->cursor_pos;
     input->cursor_visible = 1;
@@ -439,7 +432,7 @@ void wg_input_set_text(Widget* input, const char* text) {
     InputData* data = (InputData*)input->data;
     if (!data->buffer) return;
     
-    uint32_t len = gui_strlen(text);
+    uint32_t len = (uint32_t)strlen(text);
     if (len >= data->buffer_size) len = data->buffer_size - 1;
     
     gui_strncpy(data->buffer, text, len + 1);
@@ -454,156 +447,137 @@ void wg_input_set_text(Widget* input, const char* text) {
     }
 }
 
-void wg_input_insert_char(Widget* input, char c) {
+void wg_input_insert_codepoint(Widget* input, uint32_t cp) {
     if (!input || input->type != WIDGET_INPUT || !input->data) return;
-    
     InputData* data = (InputData*)input->data;
     if (!data->buffer) return;
-    
-    uint32_t len = gui_strlen(data->buffer);
-    if (len >= data->buffer_size - 1) return;
-    
+
+    char enc[8];
+    int elen = gui_utf8_encode(cp, enc, sizeof(enc));
+    if (elen <= 0) return;
+
+    uint32_t len = (uint32_t)strlen(data->buffer);
+
     if (data->selection_start != data->selection_end) {
-        uint32_t start = data->selection_start < data->selection_end ? data->selection_start : data->selection_end;
-        uint32_t end = data->selection_start > data->selection_end ? data->selection_start : data->selection_end;
-        
-        for (uint32_t i = start; i < len - (end - start); i++) {
-            data->buffer[i] = data->buffer[i + (end - start)];
-        }
-        data->buffer[len - (end - start)] = '\0';
-        data->cursor_pos = start;
-        data->selection_start = start;
-        data->selection_end = start;
-        len = gui_strlen(data->buffer);
+        uint32_t s = data->selection_start < data->selection_end ? data->selection_start : data->selection_end;
+        uint32_t e = data->selection_start > data->selection_end ? data->selection_start : data->selection_end;
+        if (e > len) e = len;
+        for (uint32_t i = s; i + (e - s) < len; i++) data->buffer[i] = data->buffer[i + (e - s)];
+        data->buffer[len - (e - s)] = '\0';
+        data->cursor_pos = s;
+        data->selection_start = s;
+        data->selection_end = s;
+        len = (uint32_t)strlen(data->buffer);
     }
-    
+
+    if (len + (uint32_t)elen >= data->buffer_size) return;
+
     for (uint32_t i = len; i > data->cursor_pos; i--) {
-        data->buffer[i] = data->buffer[i - 1];
+        data->buffer[i + elen - 1] = data->buffer[i - 1];
     }
-    
-    data->buffer[data->cursor_pos] = c;
-    data->buffer[len + 1] = '\0';
-    data->cursor_pos++;
+    for (int i = 0; i < elen; i++) {
+        data->buffer[data->cursor_pos + i] = enc[i];
+    }
+    data->buffer[len + elen] = '\0';
+    data->cursor_pos += (uint32_t)elen;
     data->selection_start = data->cursor_pos;
     data->selection_end = data->cursor_pos;
-    
+
     uint32_t visible_chars = (input->width - 8) / 8;
     if (visible_chars < 1) visible_chars = 1;
-    
-    if (data->cursor_pos > data->scroll_offset + visible_chars - 1) {
-        data->scroll_offset = data->cursor_pos - visible_chars + 1;
+    uint32_t cp_before = gui_utf8_len(data->buffer) - gui_utf8_len(data->buffer + data->cursor_pos);
+    if (cp_before > data->scroll_offset + visible_chars - 1) {
+        data->scroll_offset = cp_before - visible_chars + 1;
     }
-    
     input->needs_redraw = 1;
-    if (input->on_change) {
-        input->on_change(input, input->userdata);
-    }
+    if (input->on_change) input->on_change(input, input->userdata);
 }
 
-void wg_input_delete_char(Widget* input) {
-    if (!input || input->type != WIDGET_INPUT || !input->data) return;
-    
-    InputData* data = (InputData*)input->data;
-    if (!data->buffer) return;
-    
-    uint32_t len = gui_strlen(data->buffer);
-    
-    if (data->selection_start != data->selection_end) {
-        uint32_t start = data->selection_start < data->selection_end ? data->selection_start : data->selection_end;
-        uint32_t end = data->selection_start > data->selection_end ? data->selection_start : data->selection_end;
-        
-        for (uint32_t i = start; i < len - (end - start); i++) {
-            data->buffer[i] = data->buffer[i + (end - start)];
-        }
-        data->buffer[len - (end - start)] = '\0';
-        data->cursor_pos = start;
-        data->selection_start = start;
-        data->selection_end = start;
-    } else {
-        if (data->cursor_pos >= len) return;
-        
-        for (uint32_t i = data->cursor_pos; i < len; i++) {
-            data->buffer[i] = data->buffer[i + 1];
-        }
-    }
-    
-    input->needs_redraw = 1;
-    if (input->on_change) {
-        input->on_change(input, input->userdata);
-    }
+void wg_input_insert_char(Widget* input, char c) {
+    wg_input_insert_codepoint(input, (uint32_t)(uint8_t)c);
 }
 
 void wg_input_backspace(Widget* input) {
     if (!input || input->type != WIDGET_INPUT || !input->data) return;
-    
     InputData* data = (InputData*)input->data;
     if (!data->buffer) return;
-    
-    uint32_t len = gui_strlen(data->buffer);
-    
+    uint32_t len = (uint32_t)strlen(data->buffer);
+
     if (data->selection_start != data->selection_end) {
-        uint32_t start = data->selection_start < data->selection_end ? data->selection_start : data->selection_end;
-        uint32_t end = data->selection_start > data->selection_end ? data->selection_start : data->selection_end;
-        
-        for (uint32_t i = start; i < len - (end - start); i++) {
-            data->buffer[i] = data->buffer[i + (end - start)];
-        }
-        data->buffer[len - (end - start)] = '\0';
-        data->cursor_pos = start;
-        data->selection_start = start;
-        data->selection_end = start;
+        uint32_t s = data->selection_start < data->selection_end ? data->selection_start : data->selection_end;
+        uint32_t e = data->selection_start > data->selection_end ? data->selection_start : data->selection_end;
+        if (e > len) e = len;
+        for (uint32_t i = s; i + (e - s) < len; i++) data->buffer[i] = data->buffer[i + (e - s)];
+        data->buffer[len - (e - s)] = '\0';
+        data->cursor_pos = s;
+        data->selection_start = s;
+        data->selection_end = s;
     } else {
         if (data->cursor_pos == 0) return;
-        
-        for (uint32_t i = data->cursor_pos - 1; i < len; i++) {
-            data->buffer[i] = data->buffer[i + 1];
+        uint32_t prev = gui_utf8_prev_start(data->buffer, data->cursor_pos);
+        for (uint32_t i = prev; i + (data->cursor_pos - prev) <= len; i++) {
+            data->buffer[i] = data->buffer[i + (data->cursor_pos - prev)];
         }
-        
-        data->cursor_pos--;
-        data->selection_start = data->cursor_pos;
-        data->selection_end = data->cursor_pos;
+        data->cursor_pos = prev;
+        data->selection_start = prev;
+        data->selection_end = prev;
     }
-    
     input->needs_redraw = 1;
-    if (input->on_change) {
-        input->on_change(input, input->userdata);
+    if (input->on_change) input->on_change(input, input->userdata);
+}
+
+void wg_input_delete_char(Widget* input) {
+    if (!input || input->type != WIDGET_INPUT || !input->data) return;
+    InputData* data = (InputData*)input->data;
+    if (!data->buffer) return;
+    uint32_t len = (uint32_t)strlen(data->buffer);
+
+    if (data->selection_start != data->selection_end) {
+        uint32_t s = data->selection_start < data->selection_end ? data->selection_start : data->selection_end;
+        uint32_t e = data->selection_start > data->selection_end ? data->selection_start : data->selection_end;
+        if (e > len) e = len;
+        for (uint32_t i = s; i + (e - s) < len; i++) data->buffer[i] = data->buffer[i + (e - s)];
+        data->buffer[len - (e - s)] = '\0';
+        data->cursor_pos = s;
+        data->selection_start = s;
+        data->selection_end = s;
+    } else {
+        if (data->cursor_pos >= len) return;
+        uint32_t next = gui_utf8_next_start(data->buffer, data->cursor_pos);
+        for (uint32_t i = data->cursor_pos; i + (next - data->cursor_pos) <= len; i++) {
+            data->buffer[i] = data->buffer[i + (next - data->cursor_pos)];
+        }
     }
+    input->needs_redraw = 1;
+    if (input->on_change) input->on_change(input, input->userdata);
 }
 
 void wg_input_cursor_left(Widget* input) {
     if (!input || input->type != WIDGET_INPUT || !input->data) return;
-    
     InputData* data = (InputData*)input->data;
     if (data->cursor_pos > 0) {
-        data->cursor_pos--;
+        data->cursor_pos = gui_utf8_prev_start(data->buffer, data->cursor_pos);
         data->selection_start = data->cursor_pos;
         data->selection_end = data->cursor_pos;
-        
-        if (data->cursor_pos < data->scroll_offset) {
-            data->scroll_offset = data->cursor_pos;
-        }
-        
+        if (data->cursor_pos < data->scroll_offset) data->scroll_offset = data->cursor_pos;
         input->needs_redraw = 1;
     }
 }
 
 void wg_input_cursor_right(Widget* input) {
     if (!input || input->type != WIDGET_INPUT || !input->data) return;
-    
     InputData* data = (InputData*)input->data;
-    uint32_t len = gui_strlen(data->buffer);
+    uint32_t len = (uint32_t)strlen(data->buffer);
     if (data->cursor_pos < len) {
-        data->cursor_pos++;
+        data->cursor_pos = gui_utf8_next_start(data->buffer, data->cursor_pos);
         data->selection_start = data->cursor_pos;
         data->selection_end = data->cursor_pos;
-        
         uint32_t visible_chars = (input->width - 8) / 8;
         if (visible_chars < 1) visible_chars = 1;
-        
-        if (data->cursor_pos > data->scroll_offset + visible_chars - 1) {
-            data->scroll_offset = data->cursor_pos - visible_chars + 1;
+        uint32_t cp_before = gui_utf8_len(data->buffer) - gui_utf8_len(data->buffer + data->cursor_pos);
+        if (cp_before > data->scroll_offset + visible_chars - 1) {
+            data->scroll_offset = cp_before - visible_chars + 1;
         }
-        
         input->needs_redraw = 1;
     }
 }
@@ -624,7 +598,7 @@ void wg_input_cursor_end(Widget* input) {
     if (!input || input->type != WIDGET_INPUT || !input->data) return;
     
     InputData* data = (InputData*)input->data;
-    uint32_t len = gui_strlen(data->buffer);
+    uint32_t len = (uint32_t)strlen(data->buffer);
     data->cursor_pos = len;
     data->selection_start = len;
     data->selection_end = len;
@@ -643,7 +617,7 @@ void wg_input_select_all(Widget* input) {
     if (!input || input->type != WIDGET_INPUT || !input->data) return;
     
     InputData* data = (InputData*)input->data;
-    uint32_t len = gui_strlen(data->buffer);
+    uint32_t len = (uint32_t)strlen(data->buffer);
     data->selection_start = 0;
     data->selection_end = len;
     data->cursor_pos = len;
@@ -658,7 +632,6 @@ char* wg_input_get_text(Widget* input) {
     return data->buffer;
 }
 
-// ============ СПИСОК ============
 Widget* wg_create_list(Window* parent, float rel_x, float rel_y,
                       float rel_width, float rel_height, uint32_t visible_items) {
     if (!parent || !IS_VALID_WINDOW_PTR(parent) || rel_width < 0.2f || rel_height < 0.2f) return NULL;
@@ -823,7 +796,6 @@ void wg_list_scroll(Widget* list, int32_t delta) {
     list->needs_redraw = 1;
 }
 
-// ============ ВЫПАДАЮЩИЙ СПИСОК ============
 Widget* wg_create_dropdown(Window* parent, float rel_x, float rel_y,
                           float rel_width, float rel_height, uint32_t visible_items) {
     if (!parent || !IS_VALID_WINDOW_PTR(parent) || rel_width < 0.2f || rel_height < 0.03f) return NULL;
@@ -860,14 +832,14 @@ Widget* wg_create_dropdown(Window* parent, float rel_x, float rel_y,
     }
     
     dd->list->item_count = 0;
-    dd->list->visible_items = visible_items;
+    dd->list->visible_items = visible_items ? visible_items : 4;
     dd->list->scroll_offset = 0;
     dd->list->selected_index = 0;
     dd->list->multi_select = 0;
     dd->list->show_scrollbar = 1;
     
     dd->expanded = 0;
-    dd->dropdown_height = visible_items * 20 + 4;
+    dd->dropdown_height = dd->list->visible_items * 20 + 4;
     
     widget->data = dd;
     widget->data_size = sizeof(DropdownData);
@@ -926,21 +898,98 @@ void wg_dropdown_set_selected(Widget* dropdown, uint32_t index) {
 
 void wg_dropdown_expand(Widget* dropdown) {
     if (!dropdown || dropdown->type != WIDGET_DROPDOWN || !dropdown->data) return;
-    
     DropdownData* dd = (DropdownData*)dropdown->data;
     dd->expanded = 1;
     dropdown->needs_redraw = 1;
+    if (dropdown->parent_window) {
+        dropdown->parent_window->open_dropdown_id = dropdown->id;
+        dropdown->parent_window->dropdown_hover_index = -1;
+        dropdown->parent_window->needs_redraw = 1;
+    }
 }
 
 void wg_dropdown_collapse(Widget* dropdown) {
     if (!dropdown || dropdown->type != WIDGET_DROPDOWN || !dropdown->data) return;
-    
     DropdownData* dd = (DropdownData*)dropdown->data;
     dd->expanded = 0;
     dropdown->needs_redraw = 1;
+    if (dropdown->parent_window && dropdown->parent_window->open_dropdown_id == dropdown->id) {
+        dropdown->parent_window->open_dropdown_id = 0;
+        dropdown->parent_window->dropdown_hover_index = -1;
+        dropdown->parent_window->needs_redraw = 1;
+    }
 }
 
-// ============ СКРОЛЛБАР ============
+void wg_dropdown_close(Window* window) {
+    if (!window) return;
+    if (window->open_dropdown_id == 0) return;
+    Widget* w = window->first_widget;
+    while (w) {
+        if (w->type == WIDGET_DROPDOWN && w->id == window->open_dropdown_id) {
+            DropdownData* dd = (DropdownData*)w->data;
+            if (dd) dd->expanded = 0;
+            w->needs_redraw = 1;
+            w->state = STATE_NORMAL;
+            break;
+        }
+        w = w->next;
+    }
+    window->open_dropdown_id = 0;
+    window->dropdown_hover_index = -1;
+    window->needs_redraw = 1;
+}
+
+int wg_dropdown_is_open(Window* window) {
+    if (!window) return 0;
+    return (window->open_dropdown_id != 0) ? 1 : 0;
+}
+
+Widget* wg_dropdown_open_widget(Window* window) {
+    if (!window || window->open_dropdown_id == 0) return NULL;
+    Widget* w = window->first_widget;
+    while (w) {
+        if (w->type == WIDGET_DROPDOWN && w->id == window->open_dropdown_id) return w;
+        w = w->next;
+    }
+    return NULL;
+}
+
+int wg_dropdown_select_at_pos(Widget* dropdown, int32_t mx, int32_t my) {
+    if (!dropdown || dropdown->type != WIDGET_DROPDOWN || !dropdown->data) return 0;
+    DropdownData* dd = (DropdownData*)dropdown->data;
+    if (!dd->list || dd->list->item_count == 0) return 0;
+
+    int32_t lx = dropdown->x;
+    int32_t ly = dropdown->y + dropdown->height + 1;
+    int32_t lw = dropdown->width;
+    uint32_t rh = dropdown->height;
+    uint32_t vis = dd->list->visible_items;
+    if (vis == 0) vis = 1;
+    int32_t lh_total = (int32_t)(rh * vis);
+
+    if (mx < lx || mx >= lx + lw) return 0;
+    if (my < ly || my >= ly + lh_total) return 0;
+
+    int32_t rel = my - ly;
+    uint32_t vis_idx = (uint32_t)(rel / (int32_t)rh);
+    uint32_t abs_idx = dd->list->scroll_offset + vis_idx;
+    if (abs_idx >= dd->list->item_count) return 0;
+
+    dd->list->selected_index = abs_idx;
+    dd->expanded = 0;
+    dropdown->needs_redraw = 1;
+    dropdown->state = STATE_NORMAL;
+
+    if (dropdown->parent_window) {
+        dropdown->parent_window->open_dropdown_id = 0;
+        dropdown->parent_window->dropdown_hover_index = -1;
+        dropdown->parent_window->needs_redraw = 1;
+    }
+
+    if (dropdown->on_change) dropdown->on_change(dropdown, dropdown->userdata);
+    return 1;
+}
+
 Widget* wg_create_scrollbar(Window* parent, float rel_x, float rel_y,
                            float rel_width, float rel_height, uint8_t vertical) {
     if (!parent || !IS_VALID_WINDOW_PTR(parent)) return NULL;
@@ -1010,7 +1059,6 @@ uint32_t wg_scrollbar_get_value(Widget* scrollbar) {
     return sb->value;
 }
 
-// ============ МЕНЮ-БАР ============
 Widget* wg_create_menubar(Window* parent, float rel_x, float rel_y, float rel_width) {
     if (!parent || !IS_VALID_WINDOW_PTR(parent) || rel_width < 0.3f) return NULL;
     
@@ -1106,7 +1154,6 @@ void wg_menubar_add_item(Widget* menubar, uint32_t menu_index, const char* text,
     menubar->needs_redraw = 1;
 }
 
-// ============ ВКЛАДКИ ============
 Widget* wg_create_tab(Window* parent, float rel_x, float rel_y,
                      float rel_width, float rel_height) {
     if (!parent || !IS_VALID_WINDOW_PTR(parent) || rel_width < 0.3f || rel_height < 0.3f) return NULL;
@@ -1187,7 +1234,6 @@ uint32_t wg_tab_get_active(Widget* tab) {
     return tab_data->active_tab;
 }
 
-// ============ УПРАВЛЕНИЕ ВИДЖЕТАМИ ============
 void wg_destroy_widget(Widget* widget) {
     if (!widget) return;
     
@@ -1212,6 +1258,10 @@ void wg_destroy_widget(Widget* widget) {
                 if (widget->type == WIDGET_DROPDOWN) {
                     kfree(list);
                 }
+            }
+            if (widget->parent_window && widget->parent_window->open_dropdown_id == widget->id) {
+                widget->parent_window->open_dropdown_id = 0;
+                widget->parent_window->dropdown_hover_index = -1;
             }
         } else if (widget->type == WIDGET_MENUBAR) {
             MenubarData* mb = (MenubarData*)widget->data;

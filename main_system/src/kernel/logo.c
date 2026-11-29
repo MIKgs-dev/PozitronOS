@@ -4,8 +4,6 @@
 #include "kernel/memory.h"
 #include <stdint.h>
 
-// ============ БИТОВЫЙ МАССИВ ЛОГОТИПА (128x128) ============
-// 128 * 128 / 8 = 2048 байт
 const uint8_t logo_bitmap[8192] = {
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
@@ -521,24 +519,21 @@ const uint8_t logo_bitmap[8192] = {
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
 };
 
-// ============ ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ ============
 volatile uint8_t boot_phase = BOOT_PHASE_FADE_IN;
 volatile uint8_t boot_progress = 0;
 static uint32_t logo_x = 0, logo_y = 0;
 static uint32_t stretched_width = 0;
 static uint8_t logo_ready = 0;
+static uint8_t g_logo_with_progress = 1;
 
-// ============ НАСТРОЙКИ АНИМАЦИИ ============
 #define STRETCH_X 1.25f
 #define FADE_STEPS 50
-#define FADE_DELAY 20000  // 20ms между шагами = 1 секунда на всю анимацию
+#define FADE_DELAY 20000
 
-// ============ ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ============
 static void microdelay(uint32_t microseconds) {
     for (volatile uint32_t i = 0; i < microseconds * 20; i++);
 }
 
-// Простое смешивание (альфа 0-255)
 static uint32_t blend_with_bg(uint32_t bg, uint32_t fg, uint8_t alpha) {
     if (alpha == 0) return bg;
     if (alpha == 255) return fg;
@@ -558,7 +553,6 @@ static uint32_t blend_with_bg(uint32_t bg, uint32_t fg, uint8_t alpha) {
     return (r << 16) | (g << 8) | b;
 }
 
-// ============ ПРОГРЕСС-БАР ============
 void draw_boot_progress_bar(uint32_t x, uint32_t y, uint8_t percent) {
     struct fb_info* fb = vesa_get_info();
     if (!fb || !fb->found) return;
@@ -572,16 +566,14 @@ void draw_boot_progress_bar(uint32_t x, uint32_t y, uint8_t percent) {
     }
     if (!buffer) return;
 
-    // Позиция и размеры
     uint32_t bar_x = x - 17;
     uint32_t bar_y = y + LOGO_HEIGHT + 15;
-    uint32_t bar_width = 350;  //stretched_width;
+    uint32_t bar_width = 350;
     uint32_t bar_height = 16;
 
     uint32_t black = 0x000000;
-    uint32_t logo_color = LOGO_COLOR;  // И рамка, и заполнение - цветом логотипа
+    uint32_t logo_color = LOGO_COLOR;
 
-    // 1. ЧЁРНЫЙ фон
     for (uint32_t py = bar_y; py < bar_y + bar_height && py < fb->height; py++) {
         for (uint32_t px = bar_x; px < bar_x + bar_width && px < fb->width; px++) {
             uint32_t offset = py * fb->pitch + px * bytes_per_pixel;
@@ -595,7 +587,6 @@ void draw_boot_progress_bar(uint32_t x, uint32_t y, uint8_t percent) {
         }
     }
 
-    // 2. Заполнение цветом логотипа
     if (percent > 0) {
         uint32_t fill_width = (bar_width * percent) / 100;
         for (uint32_t py = bar_y; py < bar_y + bar_height && py < fb->height; py++) {
@@ -612,7 +603,6 @@ void draw_boot_progress_bar(uint32_t x, uint32_t y, uint8_t percent) {
         }
     }
 
-    // 3. Рамка ТОЖЕ ЦВЕТОМ ЛОГОТИПА
     for (uint32_t px = bar_x; px < bar_x + bar_width && px < fb->width; px++) {
         uint32_t offset_top = bar_y * fb->pitch + px * bytes_per_pixel;
         uint32_t offset_bottom = (bar_y + bar_height - 1) * fb->pitch + px * bytes_per_pixel;
@@ -648,7 +638,6 @@ void draw_boot_progress_bar(uint32_t x, uint32_t y, uint8_t percent) {
     }
 }
 
-// ============ ЛОГОТИП НА ЧЁРНОМ ============
 static void draw_logo_black_bg(uint32_t x, uint32_t y, uint8_t alpha) {
     struct fb_info* fb = vesa_get_info();
     if (!fb || !fb->found) return;
@@ -691,7 +680,6 @@ static void draw_logo_black_bg(uint32_t x, uint32_t y, uint8_t alpha) {
     }
 }
 
-// ============ ЛОГОТИП ПОВЕРХ GUI ============
 static void draw_logo_over_gui(uint32_t x, uint32_t y, uint8_t alpha) {
     struct fb_info* fb = vesa_get_info();
     if (!fb || !fb->found) return;
@@ -744,45 +732,45 @@ static void draw_logo_over_gui(uint32_t x, uint32_t y, uint8_t alpha) {
     }
 }
 
-// ============ ФАЗА 1: ПОЯВЛЕНИЕ ============
 static void fade_in(void) {
     serial_puts("[LOGO] Fade-in...\n");
     boot_phase = BOOT_PHASE_FADE_IN;
 
     for (uint32_t step = 0; step <= FADE_STEPS; step++) {
         uint8_t alpha = (step * 255) / FADE_STEPS;
-        
+
         vesa_fill(0x000000);
         draw_logo_black_bg(logo_x, logo_y, alpha);
-        draw_boot_progress_bar(logo_x, logo_y, 0);
+        if (g_logo_with_progress) {
+            draw_boot_progress_bar(logo_x, logo_y, 0);
+        }
 
         if (vesa_is_double_buffer_enabled()) {
             vesa_swap_buffers();
         }
-        microdelay(FADE_DELAY); // ТОРМОЗИМ ЗДЕСЬ!
+        microdelay(FADE_DELAY);
     }
-    
+
     serial_puts("[LOGO] Fade-in done\n");
     boot_phase = BOOT_PHASE_FILLING;
     logo_ready = 1;
 }
 
-// ============ ФАЗА 2: ЗАПОЛНЕНИЕ ============
 void update_boot_progress(void) {
     if (!logo_ready || boot_phase != BOOT_PHASE_FILLING) return;
 
     draw_logo_black_bg(logo_x, logo_y, 255);
-    draw_boot_progress_bar(logo_x, logo_y, boot_progress);
+
+    if (g_logo_with_progress) {
+        draw_boot_progress_bar(logo_x, logo_y, boot_progress);
+    }
 
     if (vesa_is_double_buffer_enabled()) {
         vesa_swap_buffers();
     }
-    // НЕТ ТОРМОЗОВ! Обновление происходит мгновенно
 }
 
-// ============ ФАЗА 3: ИСЧЕЗНОВЕНИЕ ============
 void fade_out_boot_logo(void) {
-    // Ждем, пока прогресс действительно станет 100
     uint32_t timeout = 10000;
     while (boot_progress < 100 && timeout--) {
         microdelay(100);
@@ -790,10 +778,9 @@ void fade_out_boot_logo(void) {
 
     if (boot_phase != BOOT_PHASE_FILLING) return;
 
-    // Пауза, чтобы увидеть 100%
     serial_puts("[LOGO] Pause at 100%\n");
     for (uint32_t i = 0; i < 10; i++) {
-        microdelay(50000); // 50ms * 10 = 500ms паузы
+        microdelay(50000);
     }
 
     serial_puts("[LOGO] Fade-out...\n");
@@ -801,24 +788,26 @@ void fade_out_boot_logo(void) {
 
     for (int32_t step = FADE_STEPS; step >= 0; step--) {
         uint8_t alpha = (step * 255) / FADE_STEPS;
-        
+
         draw_logo_over_gui(logo_x, logo_y, alpha);
-        draw_boot_progress_bar(logo_x, logo_y, 100);
+        if (g_logo_with_progress) {
+            draw_boot_progress_bar(logo_x, logo_y, 100);
+        }
 
         if (vesa_is_double_buffer_enabled()) {
             vesa_swap_buffers();
         }
-        microdelay(FADE_DELAY); // ТОРМОЗИМ ЗДЕСЬ!
+        microdelay(FADE_DELAY);
     }
 
-    // Финальное восстановление
     serial_puts("[LOGO] Fade-out done\n");
     logo_ready = 0;
     boot_phase = BOOT_PHASE_FADE_IN;
 }
 
-// ============ СТАРТ ============
-void show_boot_logo(void) {
+void show_boot_logo(int with_progress) {
+    g_logo_with_progress = with_progress ? 1 : 0;
+
     struct fb_info* fb = vesa_get_info();
     if (!fb || !fb->found) return;
 
@@ -826,16 +815,14 @@ void show_boot_logo(void) {
     logo_x = (fb->width - stretched_width) / 2;
     logo_y = (fb->height - LOGO_HEIGHT) / 2;
 
-    // Черный экран
     vesa_fill(0x000000);
     if (vesa_is_double_buffer_enabled()) {
         vesa_swap_buffers();
     }
 
-    fade_in(); // ТОРМОЗИТ ВНУТРИ!
+    fade_in();
 }
 
-// ============ СТАРЫЕ ФУНКЦИИ ============
 void draw_logo(uint32_t x, uint32_t y) {
     struct fb_info* fb = vesa_get_info();
     if (!fb || !fb->found) return;

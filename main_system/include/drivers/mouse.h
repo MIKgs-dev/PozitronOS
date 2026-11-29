@@ -20,6 +20,7 @@ void mouse_clamp_to_screen(uint32_t width, uint32_t height);
 void mouse_update(void);
 mouse_state_t mouse_get_state(void);
 
-uint8_t mouse_get_buttons(void);
+void usb_mouse_input_report(int32_t dx, int32_t dy, uint8_t buttons);
+void usb_mouse_set_connected(uint8_t connected);
 
-#endif // DRIVERS_MOUSE_H
+#endif

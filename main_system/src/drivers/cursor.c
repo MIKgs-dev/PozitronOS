@@ -3,7 +3,10 @@
 #include "drivers/timer.h"
 #include "gui/gui.h"
 
-static uint32_t cursor_backup[16 * 16];
+#define CURSOR_PAD 2
+#define CURSOR_BUF_W (16 + 2 * CURSOR_PAD)
+#define CURSOR_BUF_H (16 + 2 * CURSOR_PAD)
+static uint32_t cursor_backup[CURSOR_BUF_W * CURSOR_BUF_H];
 static uint32_t cursor_x = 400;
 static uint32_t cursor_y = 300;
 static uint8_t cursor_visible = 1;
@@ -234,45 +237,44 @@ static const uint16_t* get_cursor_bitmap(cursor_type_t type) {
 static void cursor_save_background(uint32_t x, uint32_t y) {
     struct fb_info* fb = vesa_get_info();
     if(!fb || !fb->found || !cursor_enabled) return;
-    
+
     uint32_t bytes_per_pixel = fb->bpp / 8;
     uint8_t* buffer;
-    
+
     if (vesa_is_double_buffer_enabled()) {
         buffer = (uint8_t*)vesa_get_back_buffer();
     } else {
         buffer = (uint8_t*)fb->address;
     }
-    
+
     if (!buffer) return;
-    
-    for(int dy = 0; dy < 16; dy++) {
-        uint32_t py = y + dy;
-        if(py >= fb->height) {
-            for(int dx = 0; dx < 16; dx++) {
-                cursor_backup[dy * 16 + dx] = 0;
-            }
+
+    int32_t base_x = (int32_t)x - CURSOR_PAD;
+    int32_t base_y = (int32_t)y - CURSOR_PAD;
+
+    for (int by = 0; by < CURSOR_BUF_H; by++) {
+        int32_t py = base_y + by;
+        if (py < 0 || py >= (int32_t)fb->height) {
+            for (int bx = 0; bx < CURSOR_BUF_W; bx++)
+                cursor_backup[by * CURSOR_BUF_W + bx] = 0;
             continue;
         }
-        
-        for(int dx = 0; dx < 16; dx++) {
-            uint32_t px = x + dx;
-            if(px >= fb->width) {
-                cursor_backup[dy * 16 + dx] = 0;
+        for (int bx = 0; bx < CURSOR_BUF_W; bx++) {
+            int32_t px = base_x + bx;
+            if (px < 0 || px >= (int32_t)fb->width) {
+                cursor_backup[by * CURSOR_BUF_W + bx] = 0;
                 continue;
             }
-            
-            uint32_t offset = py * fb->pitch + px * bytes_per_pixel;
-            
+            uint32_t offset = (uint32_t)py * fb->pitch + (uint32_t)px * bytes_per_pixel;
             if (bytes_per_pixel == 4) {
-                cursor_backup[dy * 16 + dx] = *(uint32_t*)(buffer + offset);
+                cursor_backup[by * CURSOR_BUF_W + bx] = *(uint32_t*)(buffer + offset);
             } else if (bytes_per_pixel == 3) {
                 uint32_t b = buffer[offset];
                 uint32_t g = buffer[offset + 1];
                 uint32_t r = buffer[offset + 2];
-                cursor_backup[dy * 16 + dx] = (r << 16) | (g << 8) | b;
+                cursor_backup[by * CURSOR_BUF_W + bx] = (r << 16) | (g << 8) | b;
             } else {
-                cursor_backup[dy * 16 + dx] = 0;
+                cursor_backup[by * CURSOR_BUF_W + bx] = 0;
             }
         }
     }
@@ -281,29 +283,29 @@ static void cursor_save_background(uint32_t x, uint32_t y) {
 static void cursor_restore_background(uint32_t x, uint32_t y) {
     struct fb_info* fb = vesa_get_info();
     if(!fb || !fb->found || !cursor_enabled || !cursor_is_drawn) return;
-    
+
     uint32_t bytes_per_pixel = fb->bpp / 8;
     uint8_t* buffer;
-    
+
     if (vesa_is_double_buffer_enabled()) {
         buffer = (uint8_t*)vesa_get_back_buffer();
     } else {
         buffer = (uint8_t*)fb->address;
     }
-    
+
     if (!buffer) return;
-    
-    for(int dy = 0; dy < 16; dy++) {
-        uint32_t py = y + dy;
-        if(py >= fb->height) continue;
-        
-        for(int dx = 0; dx < 16; dx++) {
-            uint32_t px = x + dx;
-            if(px >= fb->width) continue;
-            
-            uint32_t offset = py * fb->pitch + px * bytes_per_pixel;
-            uint32_t color = cursor_backup[dy * 16 + dx];
-            
+
+    int32_t base_x = (int32_t)x - CURSOR_PAD;
+    int32_t base_y = (int32_t)y - CURSOR_PAD;
+
+    for (int by = 0; by < CURSOR_BUF_H; by++) {
+        int32_t py = base_y + by;
+        if (py < 0 || py >= (int32_t)fb->height) continue;
+        for (int bx = 0; bx < CURSOR_BUF_W; bx++) {
+            int32_t px = base_x + bx;
+            if (px < 0 || px >= (int32_t)fb->width) continue;
+            uint32_t offset = (uint32_t)py * fb->pitch + (uint32_t)px * bytes_per_pixel;
+            uint32_t color = cursor_backup[by * CURSOR_BUF_W + bx];
             if (bytes_per_pixel == 4) {
                 *(uint32_t*)(buffer + offset) = color;
             } else if (bytes_per_pixel == 3) {
@@ -313,8 +315,16 @@ static void cursor_restore_background(uint32_t x, uint32_t y) {
             }
         }
     }
-    
+
     cursor_is_drawn = 0;
+
+    int32_t mx = (int32_t)x - CURSOR_PAD;
+    int32_t my = (int32_t)y - CURSOR_PAD;
+    uint32_t mw = CURSOR_BUF_W;
+    uint32_t mh = CURSOR_BUF_H;
+    if (mx < 0) { mw += (uint32_t)mx; mx = 0; }
+    if (my < 0) { mh += (uint32_t)my; my = 0; }
+    if (mw > 0 && mh > 0) vesa_mark_dirty((uint32_t)mx, (uint32_t)my, mw, mh);
 }
 
 static cursor_type_t determine_cursor_type(void) {
@@ -526,6 +536,14 @@ static void cursor_draw(uint32_t x, uint32_t y, cursor_type_t type) {
     last_cursor_x = x;
     last_cursor_y = y;
     cursor_is_drawn = 1;
+
+    int32_t mx = (int32_t)x - CURSOR_PAD;
+    int32_t my = (int32_t)y - CURSOR_PAD;
+    uint32_t mw = CURSOR_BUF_W;
+    uint32_t mh = CURSOR_BUF_H;
+    if (mx < 0) { mw += (uint32_t)mx; mx = 0; }
+    if (my < 0) { mh += (uint32_t)my; my = 0; }
+    if (mw > 0 && mh > 0) vesa_mark_dirty((uint32_t)mx, (uint32_t)my, mw, mh);
 }
 
 void vesa_cursor_init(void) {
@@ -646,8 +664,8 @@ uint8_t vesa_cursor_is_enabled(void) {
 void vesa_cursor_get_area(uint32_t* x, uint32_t* y, uint32_t* w, uint32_t* h) {
     if (x) *x = cursor_x;
     if (y) *y = cursor_y;
-    if (w) *w = 16;
-    if (h) *h = 16;
+    if (w) *w = CURSOR_BUF_W;
+    if (h) *h = CURSOR_BUF_H;
 }
 
 void vesa_cursor_set_type(cursor_type_t type) {

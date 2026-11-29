@@ -3,6 +3,6 @@
 
 #include <stdint.h>
 
-char* show_login_screen(const char* autologin_username);
+char* show_login_screen(const char* prefill_username, const char* autologin_username);
 
 #endif

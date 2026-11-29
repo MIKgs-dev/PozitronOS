@@ -2,7 +2,10 @@
 #include "drivers/serial.h"
 #include "kernel/memory.h"
 #include "kernel/task.h"
+#include "kernel/lang.h"
 #include "core/event.h"
+#include "lib/string.h"
+#include "drivers/timer.h"
 
 static inline void safe_remove_window_from_list(Window* window) {
     if (!window) return;
@@ -38,8 +41,36 @@ static inline void safe_add_window_to_list(Window* window) {
     gui_state.last_window = window;
 }
 
+int wm_has_modal_child(Window* window) {
+    if (!window) return 0;
+    Window* w = gui_state.first_window;
+    while (w) {
+        if (IS_VALID_WINDOW_PTR(w) && w != window &&
+            w->modal && w->visible && !w->minimized &&
+            w->modal_parent == window->id) {
+            return 1;
+        }
+        w = w->next;
+    }
+    return 0;
+}
+
+static inline uint32_t mark_x(int32_t x) {
+    return (x < 0) ? 0u : (uint32_t)x;
+}
+
+static inline uint32_t mark_w(int32_t x, uint32_t w, uint32_t screen_w) {
+    if (x < 0) {
+        uint32_t adj = (uint32_t)(-x);
+        if (adj >= w) return 0;
+        w -= adj;
+    }
+    return w;
+}
+
 void wm_start_resize(Window* window, uint32_t edge, int32_t mouse_x, int32_t mouse_y) {
     if (!IS_VALID_WINDOW_PTR(window) || !window->resizable || window->maximized) return;
+    if (wm_has_modal_child(window)) return;
     
     window->resizing = 1;
     window->resize_corner = edge;
@@ -53,6 +84,7 @@ void wm_start_resize(Window* window, uint32_t edge, int32_t mouse_x, int32_t mou
 
 void wm_do_resize(Window* window, int32_t mouse_x, int32_t mouse_y) {
     if (!IS_VALID_WINDOW_PTR(window) || !window->resizing) return;
+    if (wm_has_modal_child(window)) return;
     
     int32_t delta_x = mouse_x - window->resize_start_x;
     int32_t delta_y = mouse_y - window->resize_start_y;
@@ -135,18 +167,21 @@ void wm_do_resize(Window* window, int32_t mouse_x, int32_t mouse_y) {
     if (new_x + new_width > screen_width) new_x = screen_width - new_width;
     if (new_y + new_height > screen_height) new_y = screen_height - new_height;
     
-    // Проверяем, изменился ли размер
     if (window->x == new_x && window->y == new_y && 
         window->width == (uint32_t)new_width && window->height == (uint32_t)new_height) {
         return;
     }
+    
+    int32_t old_x = window->x;
+    int32_t old_y = window->y;
+    uint32_t old_w = window->width;
+    uint32_t old_h = window->height;
     
     window->x = new_x;
     window->y = new_y;
     window->width = new_width;
     window->height = new_height;
     
-    // Обновляем канвас
     if (window->canvas_enabled) {
         uint32_t new_canvas_width = window->width;
         uint32_t new_canvas_height = window->height - window->title_height;
@@ -186,6 +221,11 @@ void wm_do_resize(Window* window, int32_t mouse_x, int32_t mouse_y) {
     
     wg_update_all_widgets(window);
     window->needs_redraw = 1;
+    
+    vesa_mark_dirty(mark_x(old_x - 5), mark_x(old_y - 5),
+                    old_w + 10, old_h + 10);
+    vesa_mark_dirty(mark_x(window->x - 5), mark_x(window->y - 5),
+                    window->width + 10, window->height + 10);
 }
 
 void wm_end_resize(Window* window) {
@@ -212,6 +252,7 @@ void wm_end_resize(Window* window) {
 void wm_resize_window(Window* window, uint32_t width, uint32_t height) {
     if (!IS_VALID_WINDOW_PTR(window) || !window->resizable) return;
     if (window->minimized || window->maximized) return;
+    if (wm_has_modal_child(window)) return;
     
     int32_t screen_width = gui_state.screen_width;
     int32_t screen_height = gui_state.screen_height - TASKBAR_HEIGHT;
@@ -242,7 +283,6 @@ void wm_resize_window(Window* window, uint32_t width, uint32_t height) {
     window->width = new_width;
     window->height = new_height;
 
-    // Обновляем канвас
     if (window->canvas_enabled) {
         uint32_t new_canvas_width = window->width;
         uint32_t new_canvas_height = window->height - window->title_height;
@@ -315,67 +355,57 @@ Window* wm_create_window(const char* title, uint32_t x, uint32_t y,
     Window* window = (Window*)kmalloc(sizeof(Window));
     if (!window) return NULL;
     
+    memset(window, 0, sizeof(Window));
+
     window->id = gui_state.next_window_id++;
     window->x = new_x;
     window->y = new_y;
     window->width = new_width;
     window->height = new_height;
-    window->title_height = 25;
+    if (flags & WINDOW_HAS_TITLE) {
+        window->title_height = 25;
+    } else {
+        window->title_height = 0;
+    }
     window->visible = 1;
     window->has_titlebar = (flags & WINDOW_HAS_TITLE) ? 1 : 0;
     window->z_index = gui_state.window_count;
     window->focused = 0;
     window->dragging = 0;
     window->resizing = 0;
-    window->drag_offset_x = 0;
-    window->drag_offset_y = 0;
-    window->resize_corner = 0;
-    window->resize_start_x = 0;
-    window->resize_start_y = 0;
-    window->resize_start_width = 0;
-    window->resize_start_height = 0;
     window->minimized = 0;
     window->maximized = 0;
-    
-    // Инициализация канваса
-    window->canvas_back = NULL;
-    window->canvas_front = NULL;
-    window->canvas_width = 0;
-    window->canvas_height = 0;
-    window->canvas_capacity = 0;
-    window->canvas_enabled = 0;
-    window->canvas_swap_pending = 0;
-    
-    window->first_widget = NULL;
-    window->last_widget = NULL;
-    window->next = NULL;
-    window->prev = NULL;
-    window->on_close = NULL;
-    window->on_focus = NULL;
-    window->on_minimize = NULL;
-    window->on_maximize = NULL;
-    window->on_restore = NULL;
-    window->on_resize = NULL;
     window->closable = (flags & WINDOW_CLOSABLE) ? 1 : 0;
     window->movable = (flags & WINDOW_MOVABLE) ? 1 : 0;
     window->resizable = (flags & WINDOW_RESIZABLE) ? 1 : 0;
     window->minimizable = (flags & WINDOW_MINIMIZABLE) ? 1 : 0;
     window->maximizable = (flags & WINDOW_MAXIMIZABLE) ? 1 : 0;
     window->needs_redraw = 1;
-    window->in_taskbar = 1;
+    window->transparent = (flags & WINDOW_TRANSPARENT) ? 1 : 0;
+    if (flags & WINDOW_NO_TASKBAR) {
+        window->in_taskbar = 0;
+    } else {
+        window->in_taskbar = 1;
+    }
     window->is_resizing = 0;
     window->focused_widget = NULL;
     window->win_event_head = 0;
     window->win_event_tail = 0;
     window->win_event_count = 0;
 
-    for (int i = 0; i < 128; i++) {
-        window->input_queue[i].type = 0;
-    }
     window->input_head = 0;
     window->input_tail = 0;
     window->input_count = 0;
     window->input_enabled = 1;
+
+    window->modal = 0;
+    window->modal_parent = 0;
+    window->dialog_has_result = 0;
+    window->dialog_result_size = 0;
+    window->close_requested = 0;
+    window->close_request_count = 0;
+    window->close_request_first_ms = 0;
+    window->close_request_last_ms = 0;
     
     window->orig_x = new_x;
     window->orig_y = new_y;
@@ -412,7 +442,9 @@ Window* wm_create_window(const char* title, uint32_t x, uint32_t y,
         taskbar_add_window(window);
     }
     
-    wm_focus_window(window);
+    if (!(flags & WINDOW_NO_FOCUS)) {
+        wm_focus_window(window);
+    }
     return window;
 }
 
@@ -420,6 +452,16 @@ void wm_destroy_window(Window* window) {
     if (!window || window->id == 0) return;
     
     uint32_t window_id = window->id;
+
+    int32_t mx = (int32_t)window->x - 5;
+    if (mx < 0) mx = 0;
+    int32_t my = (int32_t)window->y - 5;
+    if (my < 0) my = 0;
+    uint32_t mw = window->width + 14 + (uint32_t)((int32_t)window->x - mx);
+    uint32_t mh = window->height + 14 + (uint32_t)((int32_t)window->y - my);
+
+    vesa_restore_rect_from_cache(mx, my, mw, mh);
+    vesa_mark_dirty((uint32_t)mx, (uint32_t)my, mw, mh);
     
     if (window->in_taskbar) {
         taskbar_remove_window(window);
@@ -455,7 +497,6 @@ void wm_destroy_window(Window* window) {
         window->title = NULL;
     }
 
-    // Очистка канваса
     if (window->canvas_back) {
         kfree(window->canvas_back);
         window->canvas_back = NULL;
@@ -485,6 +526,16 @@ void wm_destroy_window(Window* window) {
     while (w) {
         if (IS_VALID_WINDOW_PTR(w)) {
             w->z_index = z++;
+            if (w->visible && !w->minimized) {
+                w->needs_redraw = 1;
+                int32_t ux = (int32_t)w->x - 5;
+                if (ux < 0) ux = 0;
+                int32_t uy = (int32_t)w->y - 5;
+                if (uy < 0) uy = 0;
+                uint32_t uw = w->width + 14 + (uint32_t)((int32_t)w->x - ux);
+                uint32_t uh = w->height + 14 + (uint32_t)((int32_t)w->y - uy);
+                vesa_mark_dirty((uint32_t)ux, (uint32_t)uy, uw, uh);
+            }
         }
         w = w->next;
     }
@@ -492,52 +543,102 @@ void wm_destroy_window(Window* window) {
 
 void wm_bring_to_front(Window* window) {
     if (!IS_VALID_WINDOW_PTR(window) || !gui_state.first_window) return;
-    if (window == gui_state.last_window) return;
-    
+    if (!window->in_taskbar && window->owner_pid != 0 && !window->modal) return;
+    if (window == gui_state.last_window && !window->modal &&
+        !wm_has_modal_child(window)) return;
+
     safe_remove_window_from_list(window);
     safe_add_window_to_list(window);
-    
-    int32_t z = 0;
+
+    Window* child = NULL;
     Window* w = gui_state.first_window;
     while (w) {
-        if (IS_VALID_WINDOW_PTR(w)) {
-            w->z_index = z++;
-            w = w->next;
-        } else {
-            w = w->next;
+        if (IS_VALID_WINDOW_PTR(w) && w != window &&
+            w->modal && w->visible && !w->minimized &&
+            w->owner_pid == window->owner_pid) {
+            Window* p = w;
+            while (p && p->modal_parent) {
+                if (p->modal_parent == window->id) { child = w; break; }
+                Window* pp = gui_get_window_by_id(p->modal_parent);
+                if (!pp) break;
+                p = pp;
+            }
+            if (child) break;
         }
+        w = w->next;
     }
-    
-    wm_focus_window(window);
+    if (child && child != gui_state.last_window) {
+        safe_remove_window_from_list(child);
+        safe_add_window_to_list(child);
+    }
+
+    int32_t z = 0;
+    Window* it = gui_state.first_window;
+    while (it) {
+        if (IS_VALID_WINDOW_PTR(it)) {
+            it->z_index = z++;
+            it->needs_redraw = 1;
+            if (it->visible && !it->minimized) {
+               vesa_mark_dirty(mark_x(it->x - 5), mark_x(it->y - 5),
+                              it->width + 10, it->height + 10);
+            }
+        }
+        it = it->next;
+    }
 }
 
 void wm_focus_window(Window* window) {
     if (!IS_VALID_WINDOW_PTR(window)) return;
-    
+
     if (window->minimized) {
         wm_restore_window(window);
     }
-    
-    if (gui_state.focused_window && 
+
+    Window* active_modal = NULL;
+    Window* w = gui_state.first_window;
+    while (w) {
+        if (IS_VALID_WINDOW_PTR(w) && w->modal && w->visible && !w->minimized &&
+            w->owner_pid == window->owner_pid) {
+            active_modal = w;
+            break;
+        }
+        w = w->next;
+    }
+
+    if (active_modal && active_modal != window) {
+        Window* root = window;
+        while (root && root->modal_parent) {
+            Window* p = gui_get_window_by_id(root->modal_parent);
+            if (!p) break;
+            root = p;
+        }
+        if (root != active_modal) {
+            window = active_modal;
+        }
+    }
+
+    if (gui_state.focused_window &&
         IS_VALID_WINDOW_PTR(gui_state.focused_window) &&
         gui_state.focused_window != window) {
         gui_state.focused_window->focused = 0;
         gui_state.focused_window->needs_redraw = 1;
     }
-    
+
     gui_state.focused_window = window;
     window->focused = 1;
     window->needs_redraw = 1;
-    
+
     wm_bring_to_front(window);
-    
+
     if (window->on_focus) {
         window->on_focus(window);
     }
-    
+
     if (window->in_taskbar) {
         taskbar_update_window(window);
     }
+    vesa_mark_dirty(mark_x(window->x - 5), mark_x(window->y - 5),
+                    window->width + 10, window->height + 10);
 }
 
 Window* wm_get_focused_window(void) {
@@ -549,20 +650,42 @@ Window* wm_get_focused_window(void) {
 
 Window* wm_find_window_at(uint32_t x, uint32_t y) {
     Window* window = gui_state.last_window;
+    Window* hit = NULL;
+
     while (window) {
-        if (IS_VALID_WINDOW_PTR(window) && 
-            window->visible && !window->minimized &&
-            point_in_rect(x, y, window->x, window->y, 
-                         window->width, window->height)) {
-            return window;
+        if (IS_VALID_WINDOW_PTR(window) &&
+            window->visible && !window->minimized) {
+            if (point_in_rect(x, y, window->x, window->y,
+                              window->width, window->height)) {
+                hit = window;
+                break;
+            }
         }
         window = window->prev;
     }
-    return NULL;
+
+    if (!hit) return NULL;
+
+    if (hit->modal) return hit;
+
+    Window* modal_for_pid = NULL;
+    Window* w = gui_state.first_window;
+    while (w) {
+        if (IS_VALID_WINDOW_PTR(w) && w->modal && w->visible && !w->minimized &&
+            w->owner_pid == hit->owner_pid) {
+            modal_for_pid = w;
+            break;
+        }
+        w = w->next;
+    }
+    if (modal_for_pid) return modal_for_pid;
+
+    return hit;
 }
 
 void wm_move_window(Window* window, int32_t x, int32_t y) {
     if (!IS_VALID_WINDOW_PTR(window) || !window->movable || window->minimized || window->maximized) return;
+    if (wm_has_modal_child(window)) return;
     
     int32_t screen_width = gui_state.screen_width;
     int32_t screen_height = gui_state.screen_height - TASKBAR_HEIGHT;
@@ -577,8 +700,12 @@ void wm_move_window(Window* window, int32_t x, int32_t y) {
     if (x < 0) x = 0;
     if (y < 0) y = 0;
     
+    int32_t old_x = window->x;
+    int32_t old_y = window->y;
     int32_t delta_x = x - window->x;
     int32_t delta_y = y - window->y;
+    
+    if (delta_x == 0 && delta_y == 0) return;
     
     Widget* widget = window->first_widget;
     while (widget) {
@@ -603,13 +730,27 @@ void wm_move_window(Window* window, int32_t x, int32_t y) {
     }
     
     window->needs_redraw = 1;
+    
+    vesa_mark_dirty(mark_x(old_x - 5), mark_x(old_y - 5),
+                    (uint32_t)(win_width + 10), (uint32_t)(win_height + 10));
+    vesa_mark_dirty(mark_x(x - 5), mark_x(y - 5),
+                    (uint32_t)(win_width + 10), (uint32_t)(win_height + 10));
 }
 
 void wm_close_window(Window* window) {
     if (!window || window->id == 0) return;
 
-    uint32_t pid_to_kill = window->owner_pid;
+    uint32_t owner_pid = window->owner_pid;
     uint32_t win_id = window->id;
+
+    int32_t mx = (int32_t)window->x - 6;
+    if (mx < 0) mx = 0;
+    int32_t my = (int32_t)window->y - 6;
+    if (my < 0) my = 0;
+    uint32_t mw = window->width + 16 + (uint32_t)((int32_t)window->x - mx);
+    uint32_t mh = window->height + 16 + (uint32_t)((int32_t)window->y - my);
+
+    uint8_t was_focused = (gui_state.focused_window == window) ? 1 : 0;
 
     safe_remove_window_from_list(window);
     gui_unregister_window(win_id);
@@ -620,15 +761,14 @@ void wm_close_window(Window* window) {
 
     if (gui_state.focused_window == window) {
         gui_state.focused_window = NULL;
-        if (gui_state.last_window && IS_VALID_WINDOW_PTR(gui_state.last_window)) {
-            gui_state.focused_window = gui_state.last_window;
-            gui_state.focused_window->focused = 1;
-            gui_state.focused_window->needs_redraw = 1;
-        }
+    }
+
+    if (gui_state.dragging_window == window) {
+        gui_state.dragging_window = NULL;
     }
 
     if (gui_state.focus_widget && gui_state.focus_widget->parent_window == window) {
-        gui_state.focus_widget = NULL;
+        gui_clear_focus();
     }
 
     Widget* widget = window->first_widget;
@@ -645,7 +785,6 @@ void wm_close_window(Window* window) {
         window->title = NULL;
     }
 
-    // Очистка канваса
     if (window->canvas_back) {
         kfree(window->canvas_back);
         window->canvas_back = NULL;
@@ -663,28 +802,55 @@ void wm_close_window(Window* window) {
     window->id = 0;
     kfree(window);
 
+    if (gui_state.window_count > 0) {
+        gui_state.window_count--;
+    }
+
+    vesa_restore_rect_from_cache(mx, my, mw, mh);
+
     int32_t z = 0;
     Window* w = gui_state.first_window;
     while (w) {
         if (IS_VALID_WINDOW_PTR(w)) {
             w->z_index = z++;
+            if (w->visible && !w->minimized) {
+                w->needs_redraw = 1;
+            }
         }
         w = w->next;
     }
 
-    if (gui_state.window_count > 0) {
-        gui_state.window_count--;
+    if (was_focused && gui_state.last_window && IS_VALID_WINDOW_PTR(gui_state.last_window) &&
+        gui_state.last_window->visible && !gui_state.last_window->minimized) {
+        wm_focus_window(gui_state.last_window);
     }
 
-    gui_force_redraw();
+    vesa_mark_dirty((uint32_t)mx, (uint32_t)my, mw, mh);
+    w = gui_state.first_window;
+    while (w) {
+        if (IS_VALID_WINDOW_PTR(w) && w->visible && !w->minimized) {
+            int32_t ux = (int32_t)w->x - 6;
+            if (ux < 0) ux = 0;
+            int32_t uy = (int32_t)w->y - 6;
+            if (uy < 0) uy = 0;
+            uint32_t uw = w->width + 16 + (uint32_t)((int32_t)w->x - ux);
+            uint32_t uh = w->height + 16 + (uint32_t)((int32_t)w->y - uy);
+            vesa_mark_dirty((uint32_t)ux, (uint32_t)uy, uw, uh);
+        }
+        w = w->next;
+    }
 
-    if (pid_to_kill > 0) {
-        task_kill_by_pid(pid_to_kill);
+    if (owner_pid > 0) {
+        wm_kill_process_if_no_windows(owner_pid);
     }
 }
 
 void wm_maximize_window(Window* window) {
     if (!IS_VALID_WINDOW_PTR(window) || window->maximized || !window->maximizable) return;
+    if (wm_has_modal_child(window)) return;
+    
+    vesa_mark_dirty(mark_x(window->x - 5), mark_x(window->y - 5),
+                    window->width + 10, window->height + 10);
     
     window->normal_x = window->x;
     window->normal_y = window->y;
@@ -703,7 +869,6 @@ void wm_maximize_window(Window* window) {
     window->movable = 0;
     window->resizable = 0;
     
-    // Обновляем канвас при максимизации
     if (window->canvas_enabled) {
         uint32_t new_canvas_width = window->width;
         uint32_t new_canvas_height = window->height - window->title_height;
@@ -744,6 +909,9 @@ void wm_maximize_window(Window* window) {
     wg_update_all_widgets(window);
     window->needs_redraw = 1;
     
+    vesa_mark_dirty(mark_x(window->x - 5), mark_x(window->y - 5),
+                    window->width + 10, window->height + 10);
+    
     if (window->on_maximize) {
         window->on_maximize(window);
     }
@@ -751,6 +919,7 @@ void wm_maximize_window(Window* window) {
 
 void wm_minimize_window(Window* window) {
     if (!IS_VALID_WINDOW_PTR(window) || !window->minimizable || window->minimized) return;
+    if (wm_has_modal_child(window)) return;
     
     uint8_t was_maximized = window->maximized;
     
@@ -764,6 +933,14 @@ void wm_minimize_window(Window* window) {
         window->orig_y = window->y;
         window->orig_width = window->width;
         window->orig_height = window->height;
+    }
+    
+    {
+        int32_t mx = (int32_t)window->x - 5; if (mx < 0) mx = 0;
+        int32_t my = (int32_t)window->y - 5; if (my < 0) my = 0;
+        vesa_mark_dirty((uint32_t)mx, (uint32_t)my,
+                        window->width + 10 + (window->x - mx),
+                        window->height + 10 + (window->y - my));
     }
     
     window->visible = 0;
@@ -800,9 +977,6 @@ void wm_minimize_window(Window* window) {
     if (window->in_taskbar) {
         taskbar_update_window(window);
     }
-    
-    vesa_mark_dirty(window->x - 5, window->y - 5, 
-                   window->width + 10, window->height + 10);
 }
 
 void wm_restore_window(Window* window) {
@@ -828,7 +1002,6 @@ void wm_restore_window(Window* window) {
             window->resizable = window->orig_resizable;
         }
         
-        // Обновляем канвас при восстановлении
         if (window->canvas_enabled) {
             uint32_t new_canvas_width = window->width;
             uint32_t new_canvas_height = window->height - window->title_height;
@@ -855,6 +1028,14 @@ void wm_restore_window(Window* window) {
         serial_puts("[WM] Window restored from minimized\n");
     }
     else if (window->maximized) {
+        {
+            int32_t mx = (int32_t)window->x - 5; if (mx < 0) mx = 0;
+            int32_t my = (int32_t)window->y - 5; if (my < 0) my = 0;
+            vesa_mark_dirty((uint32_t)mx, (uint32_t)my,
+                            window->width + 10 + (window->x - mx),
+                            window->height + 10 + (window->y - my));
+        }
+        
         window->x = window->normal_x;
         window->y = window->normal_y;
         window->width = window->normal_width;
@@ -864,7 +1045,6 @@ void wm_restore_window(Window* window) {
         window->movable = window->orig_movable;
         window->resizable = window->orig_resizable;
         
-        // Обновляем канвас при восстановлении
         if (window->canvas_enabled) {
             uint32_t new_canvas_width = window->width;
             uint32_t new_canvas_height = window->height - window->title_height;
@@ -892,6 +1072,14 @@ void wm_restore_window(Window* window) {
         return;
     }
     
+    {
+        int32_t mx = (int32_t)window->x - 5; if (mx < 0) mx = 0;
+        int32_t my = (int32_t)window->y - 5; if (my < 0) my = 0;
+        vesa_mark_dirty((uint32_t)mx, (uint32_t)my,
+                        window->width + 10 + (window->x - mx),
+                        window->height + 10 + (window->y - my));
+    }
+    
     if (window->in_taskbar) {
         taskbar_update_window(window);
     }
@@ -900,49 +1088,253 @@ void wm_restore_window(Window* window) {
     wm_focus_window(window);
 }
 
+static void wm_destroy_modal_children(Window* parent) {
+    if (!parent) return;
+    uint32_t parent_id = parent->id;
+
+    Window* w = gui_state.first_window;
+    while (w) {
+        Window* next = w->next;
+        if (IS_VALID_WINDOW_PTR(w) && w != parent &&
+            w->modal && w->modal_parent == parent_id) {
+            wm_destroy_modal_children(w);
+            w->owner_pid = 0;
+            wm_close_window(w);
+        }
+        w = next;
+    }
+}
+
 void wm_destroy_windows_by_pid(uint32_t pid) {
     if (pid == 0) return;
 
-    Window* window = gui_state.first_window;
-    while (window) {
-        Window* next_window = window->next; 
-        
-        if (IS_VALID_WINDOW_PTR(window) && window->id != 0 && window->owner_pid == pid) {
-            window->owner_pid = 0; 
-            wm_close_window(window); 
+    while (1) {
+        Window* target = NULL;
+        Window* window = gui_state.first_window;
+
+        while (window) {
+            if (IS_VALID_WINDOW_PTR(window) && window->id != 0 && window->owner_pid == pid) {
+                target = window;
+                break;
+            }
+            window = window->next;
         }
-        window = next_window;
+
+        if (!target) break;
+
+        wm_destroy_modal_children(target);
+
+        if (IS_VALID_WINDOW_PTR(target) && target->id != 0 && target->owner_pid == pid) {
+            target->owner_pid = 0;
+            wm_close_window(target);
+        }
+    }
+}
+
+void wm_kill_process_if_no_windows(uint32_t pid) {
+    if (pid == 0) return;
+
+    Window* w = gui_state.first_window;
+    while (w) {
+        if (IS_VALID_WINDOW_PTR(w) && w->owner_pid == pid) {
+            return;
+        }
+        w = w->next;
+    }
+
+    serial_puts("[WM] Killing PID ");
+    serial_puts_num(pid);
+    serial_puts(" (no windows left)\n");
+    task_kill_by_pid(pid);
+}
+
+static Window* wm_not_responding_dialog = NULL;
+static uint32_t wm_not_responding_pid = 0;
+static uint32_t wm_not_responding_window_id = 0;
+
+typedef struct {
+    uint32_t pid;
+    uint32_t window_id;
+} wm_nr_ctx_t;
+
+static void wm_nr_wait_cb(Widget* widget, void* userdata) {
+    (void)widget;
+    (void)userdata;
+
+    Window* win = gui_get_window_by_id(wm_not_responding_window_id);
+    if (win) {
+        win->close_requested = 0;
+        win->close_request_count = 0;
+        win->close_request_first_ms = 0;
+        win->close_request_last_ms = 0;
+    }
+
+    if (wm_not_responding_dialog && IS_VALID_WINDOW_PTR(wm_not_responding_dialog)) {
+        Window* dlg = wm_not_responding_dialog;
+        wm_not_responding_dialog = NULL;
+        wm_not_responding_pid = 0;
+        wm_not_responding_window_id = 0;
+        wm_close_window(dlg);
+    }
+}
+
+static void wm_nr_kill_cb(Widget* widget, void* userdata) {
+    (void)widget;
+    (void)userdata;
+
+    uint32_t pid = wm_not_responding_pid;
+
+    if (wm_not_responding_dialog && IS_VALID_WINDOW_PTR(wm_not_responding_dialog)) {
+        Window* dlg = wm_not_responding_dialog;
+        wm_not_responding_dialog = NULL;
+        wm_not_responding_pid = 0;
+        wm_not_responding_window_id = 0;
+        wm_close_window(dlg);
+    }
+
+    if (pid > 0) {
+        serial_puts("[WM] Force killing PID ");
+        serial_puts_num(pid);
+        serial_puts(" (not responding)\n");
+        task_kill_by_pid(pid);
+    }
+}
+
+void wm_show_not_responding_dialog(uint32_t pid, uint32_t window_id) {
+    if (pid == 0) return;
+
+    if (wm_not_responding_dialog && IS_VALID_WINDOW_PTR(wm_not_responding_dialog)) {
+        if (wm_not_responding_pid == pid) {
+            return;
+        }
+        Window* old = wm_not_responding_dialog;
+        wm_not_responding_dialog = NULL;
+        wm_not_responding_pid = 0;
+        wm_not_responding_window_id = 0;
+        wm_close_window(old);
+    }
+
+    int32_t sw = gui_state.screen_width;
+    int32_t sh = gui_state.screen_height;
+    uint32_t w = 380;
+    uint32_t h = 150;
+    int32_t x = (sw - (int32_t)w) / 2;
+    int32_t y = (sh - (int32_t)h) / 2;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+
+    Window* dlg = wm_create_window(L("wm.not_responding.title"),
+                                   x, y, w, h,
+                                   WINDOW_CLOSABLE | WINDOW_MOVABLE |
+                                   WINDOW_HAS_TITLE | WINDOW_NO_TASKBAR);
+    if (!dlg) return;
+
+    dlg->owner_pid = 0;
+
+    wg_create_label(dlg, L("wm.not_responding.line1"), 0.05f, 0.15f);
+    wg_create_label(dlg, L("wm.not_responding.line2"), 0.05f, 0.32f);
+
+    Widget* wait_btn = wg_create_button(dlg, L("wm.btn.wait"),
+                                        0.08f, 0.62f, 0.38f, 0.22f,
+                                        wm_nr_wait_cb, NULL);
+    Widget* kill_btn = wg_create_button(dlg, L("wm.btn.close"),
+                                        0.54f, 0.62f, 0.38f, 0.22f,
+                                        wm_nr_kill_cb, NULL);
+
+    (void)wait_btn;
+    (void)kill_btn;
+
+    wm_not_responding_dialog = dlg;
+    wm_not_responding_pid = pid;
+    wm_not_responding_window_id = window_id;
+
+    wm_focus_window(dlg);
+    gui_force_redraw();
+
+    serial_puts("[WM] Not-responding dialog for PID ");
+    serial_puts_num(pid);
+    serial_puts(" (win ");
+    serial_puts_num(window_id);
+    serial_puts(")\n");
+}
+
+void wm_request_close(Window* window) {
+    if (!IS_VALID_WINDOW_PTR(window)) return;
+
+    if (window->owner_pid == 0) {
+        wm_close_window(window);
+        return;
+    }
+
+    if (window->modal) {
+        wm_close_window(window);
+        return;
+    }
+
+    if (wm_has_modal_child(window)) {
+        return;
+    }
+
+    uint32_t now_ms = timer_get_ticks() * 10;
+
+    if (!window->close_requested) {
+        window->close_requested = 1;
+        window->close_request_count = 0;
+        window->close_request_first_ms = now_ms;
+        window->close_request_last_ms = now_ms;
+    }
+
+    if (window->close_request_last_ms != 0 &&
+        now_ms - window->close_request_last_ms > 3000) {
+        window->close_request_count = 0;
+        window->close_request_first_ms = now_ms;
+    }
+
+    window->close_request_count++;
+    window->close_request_last_ms = now_ms;
+
+    event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = POZ_EVENT_WINDOW_CLOSE_REQUEST;
+    ev.data1 = window->id;
+    ev.data2 = 0;
+    ev.timestamp = timer_get_ticks();
+    wm_post_to_window(window, ev);
+
+    if (window->close_request_count >= 3) {
+        window->close_request_count = 0;
+        window->close_request_first_ms = 0;
+        window->close_request_last_ms = 0;
+        wm_show_not_responding_dialog(window->owner_pid, window->id);
     }
 }
 
 void wm_post_to_window(Window* win, event_t ev) {
     if (!win) return;
-    
-    asm volatile("cli");
-    
+    uint32_t flags;
+    asm volatile("pushf; pop %0; cli" : "=r"(flags) :: "memory");
     if (win->win_event_count >= WIN_EVENT_QUEUE_SIZE) {
         win->win_event_head = (win->win_event_head + 1) % WIN_EVENT_QUEUE_SIZE;
         win->win_event_count--;
     }
-    
     win->win_events[win->win_event_tail] = ev;
     win->win_event_tail = (win->win_event_tail + 1) % WIN_EVENT_QUEUE_SIZE;
     win->win_event_count++;
-    
-    asm volatile("sti");
+    if (flags & 0x200) asm volatile("sti" ::: "memory");
 }
 
 void wm_push_input_event(Window* win, input_event_t ev) {
     if (!win || !win->input_enabled) return;
-    
+    uint32_t flags;
+    asm volatile("pushf; pop %0; cli" : "=r"(flags) :: "memory");
     if (win->input_count >= 128) {
         win->input_head = (win->input_head + 1) % 128;
         win->input_count--;
     }
-    
     win->input_queue[win->input_tail] = ev;
     win->input_tail = (win->input_tail + 1) % 128;
     win->input_count++;
+    if (flags & 0x200) asm volatile("sti" ::: "memory");
 }
 
 void wm_cleanup_all_windows(void) {
@@ -981,6 +1373,21 @@ void wm_cleanup_all_windows(void) {
     gui_state.focus_widget = NULL;
     gui_state.window_count = 0;
     gui_state.dragging_window = NULL;
+}
+
+int wm_set_modal(uint32_t window_id, uint32_t parent_id) {
+    Window* win = gui_get_window_by_id(window_id);
+    if (!win) return -1;
+    if (parent_id != 0) {
+        Window* parent = gui_get_window_by_id(parent_id);
+        if (!parent) return -2;
+        win->modal_parent = parent_id;
+    } else {
+        win->modal_parent = 0;
+    }
+    win->modal = (win->modal_parent != 0) ? 1 : 0;
+    win->needs_redraw = 1;
+    return 0;
 }
 
 void wm_dump_info(void) {
@@ -1029,6 +1436,7 @@ void wm_dump_info(void) {
             if (window->maximized) serial_puts("[MAX] ");
             if (window->focused) serial_puts("[F] ");
             if (window->resizing) serial_puts("[RESIZE] ");
+            if (window->modal) serial_puts("[MODAL] ");
             serial_puts("\n");
         }
         window = window->next;

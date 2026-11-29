@@ -6,6 +6,8 @@
 #include <drivers/mouse.h>
 #include <gui/gui.h>
 #include <gui/shutdown.h>
+#include <gui/font.h>
+#include <kernel/lang.h>
 #include <lib/string.h>
 #include <stdarg.h>
 #include <lib/mini_printf.h>
@@ -35,7 +37,7 @@ typedef struct {
     uint8_t gui_ready;
     uint32_t screen_w;
     uint32_t screen_h;
-    
+
     uint8_t mouse_down;
     int clicked_index;
     uint8_t clicked_body;
@@ -44,9 +46,14 @@ typedef struct {
     notif_t modal_source;
     int modal_src_index;
     uint32_t modal_freeze_tick;
-    
+
     uint32_t modal_x, modal_y, modal_w, modal_h;
     uint32_t modal_btn_x, modal_btn_y, modal_btn_w, modal_btn_h;
+
+    int32_t prev_y[NOTIF_MAX_COUNT];
+    uint32_t prev_id[NOTIF_MAX_COUNT];
+    uint8_t prev_modal_active;
+    uint32_t prev_modal_x, prev_modal_y, prev_modal_w, prev_modal_h;
 } notif_sys_t;
 
 static notif_sys_t notif = {0};
@@ -62,44 +69,58 @@ static uint32_t notif_get_color(notif_type_t type) {
 
 static const char* notif_get_type_string(notif_type_t type) {
     switch (type) {
-        case NOTIF_INFO:    return "Information";
-        case NOTIF_WARNING: return "Warning";
-        case NOTIF_ERROR:   return "Error";
-        default:            return "Unknown";
+        case NOTIF_INFO:    return L("notif.info");
+        case NOTIF_WARNING: return L("notif.warning");
+        case NOTIF_ERROR:   return L("notif.error");
+        default:            return "?";
     }
 }
 
-static int notif_check_close(int index, int y, uint32_t mx, uint32_t my) {
-    uint32_t x = notif.screen_w - NOTIF_WIDTH - NOTIF_PADDING;
-    uint32_t close_x = x + NOTIF_WIDTH - 20;
-    uint32_t close_y = y + 5;
-    
-    return (mx >= close_x && mx < close_x + 15 &&
-            my >= close_y && my < close_y + 15);
+static void notif_mark_dirty_y(int32_t y) {
+    uint32_t nx = notif.screen_w - NOTIF_WIDTH - NOTIF_PADDING;
+    int32_t ny = y;
+    int32_t nh = NOTIF_HEIGHT;
+    if (ny < 0) { nh += ny; ny = 0; }
+    if (nh <= 0) return;
+    vesa_mark_dirty(nx, (uint32_t)ny, NOTIF_WIDTH, (uint32_t)nh);
 }
 
-static int notif_check_body(int index, int y, uint32_t mx, uint32_t my) {
+static int notif_check_close(const notif_t* n, uint32_t mx, uint32_t my) {
+    uint32_t x = notif.screen_w - NOTIF_WIDTH - NOTIF_PADDING;
+    uint32_t close_x = x + NOTIF_WIDTH - 20;
+    int32_t close_y = n->current_y + 5;
+    return (mx >= close_x && mx < close_x + 15 &&
+            (int32_t)my >= close_y && (int32_t)my < close_y + 15);
+}
+
+static int notif_check_body(const notif_t* n, uint32_t mx, uint32_t my) {
     uint32_t x = notif.screen_w - NOTIF_WIDTH - NOTIF_PADDING;
     return (mx >= x && mx < x + NOTIF_WIDTH &&
-            my >= (uint32_t)y && my < (uint32_t)(y + NOTIF_HEIGHT));
+            (int32_t)my >= n->current_y &&
+            (int32_t)my < n->current_y + NOTIF_HEIGHT);
+}
+
+static inline int notif_is_on_screen(const notif_t* n) {
+    return (n->current_y < (int32_t)notif.screen_h &&
+            n->current_y + NOTIF_HEIGHT > 0);
+}
+
+static void notif_invalidate_under(void) {
+    if (notif.gui_ready) gui_force_redraw();
 }
 
 static void notif_recalc_targets(void) {
     uint32_t start_y = notif.screen_h - NOTIF_HEIGHT - NOTIF_PADDING - 30;
     int visible_count = 0;
-    
     for (int i = 0; i < NOTIF_MAX_COUNT; i++) {
         if (notif.notifs[i].id == 0) continue;
-        
         int target_y = start_y - visible_count * (NOTIF_HEIGHT + NOTIF_PADDING);
-        
         if (notif.notifs[i].current_y != target_y && !notif.notifs[i].moving) {
             notif.notifs[i].moving = 1;
             notif.notifs[i].move_start_y = notif.notifs[i].current_y;
             notif.notifs[i].target_y = target_y;
             notif.notifs[i].move_step = 0;
         }
-        
         visible_count++;
     }
 }
@@ -107,67 +128,81 @@ static void notif_recalc_targets(void) {
 static void notif_remove(int index) {
     if (index < 0 || index >= NOTIF_MAX_COUNT) return;
     if (notif.notifs[index].id == 0) return;
-    
-    uint32_t x = notif.screen_w - NOTIF_WIDTH - NOTIF_PADDING;
-    vesa_mark_dirty(x, notif.notifs[index].current_y, NOTIF_WIDTH, NOTIF_HEIGHT);
-    
-    for (int i = index; i < NOTIF_MAX_COUNT - 1; i++) {
-        notif.notifs[i] = notif.notifs[i + 1];
+
+    if (notif.modal_active) {
+        if (notif.modal_src_index == index) {
+            notif.modal_active = 0;
+            notif_invalidate_under();
+            vesa_mark_dirty(notif.modal_x, notif.modal_y,
+                            notif.modal_w, notif.modal_h);
+        } else if (notif.modal_src_index > index) {
+            notif.modal_src_index--;
+        }
     }
+
+    for (int i = 0; i < NOTIF_MAX_COUNT; i++) {
+        if (notif.notifs[i].id == 0) continue;
+        notif_mark_dirty_y(notif.notifs[i].current_y);
+    }
+
+    for (int i = index; i < NOTIF_MAX_COUNT - 1; i++) notif.notifs[i] = notif.notifs[i + 1];
     memset(&notif.notifs[NOTIF_MAX_COUNT - 1], 0, sizeof(notif_t));
-    
     if (notif.count > 0) notif.count--;
+
+    notif_invalidate_under();
     notif_recalc_targets();
+
+    for (int i = 0; i < NOTIF_MAX_COUNT; i++) {
+        if (notif.notifs[i].id == 0) continue;
+        notif_mark_dirty_y(notif.notifs[i].current_y);
+    }
 }
 
 static void notif_draw_one(notif_t* n) {
-    if (n->current_y < -NOTIF_HEIGHT || n->current_y > notif.screen_h) return;
-    
+    if (!notif_is_on_screen(n)) return;
+
+    int32_t top    = n->current_y;
+    int32_t bottom = n->current_y + NOTIF_HEIGHT;
+    if (top < 0) top = 0;
+    if (bottom > (int32_t)notif.screen_h) bottom = (int32_t)notif.screen_h;
+    if (bottom <= top) return;
+    uint32_t y = (uint32_t)top;
+    uint32_t h = (uint32_t)(bottom - top);
+
     uint32_t x = notif.screen_w - NOTIF_WIDTH - NOTIF_PADDING;
     uint32_t color = notif_get_color(n->type);
-    
-    for (int j = 0; j < NOTIF_HEIGHT; j++) {
-        for (int i = 0; i < NOTIF_WIDTH; i++) {
-            uint32_t px = x + i;
-            uint32_t py = n->current_y + j;
-            
-            if (px >= notif.screen_w || py >= notif.screen_h || py < 0) continue;
-            
-            if (i < NOTIF_BAR_WIDTH) {
-                vesa_put_pixel(px, py, color);
-            } else {
-                vesa_put_pixel(px, py, COLOR_BG);
-            }
-            
-            if (j == 0 || j == NOTIF_HEIGHT-1 || i == 0 || i == NOTIF_WIDTH-1) {
-                vesa_put_pixel(px, py, COLOR_BORDER);
-            }
-        }
-    }
-    
+
+    vesa_draw_rect(x, y, NOTIF_WIDTH, h, COLOR_BG);
+    vesa_draw_rect(x, y, NOTIF_BAR_WIDTH, h, color);
+
+    vesa_draw_rect(x, y, NOTIF_WIDTH, 1, COLOR_BORDER);
+    if (n->current_y + NOTIF_HEIGHT <= (int32_t)notif.screen_h)
+        vesa_draw_rect(x, (uint32_t)(n->current_y + NOTIF_HEIGHT - 1),
+                       NOTIF_WIDTH, 1, COLOR_BORDER);
+    vesa_draw_rect(x, y, 1, h, COLOR_BORDER);
+    vesa_draw_rect(x + NOTIF_WIDTH - 1, y, 1, h, COLOR_BORDER);
+
     uint32_t text_x = x + NOTIF_BAR_WIDTH + 8;
-    uint32_t text_y = n->current_y + 10;
-    vesa_draw_text(text_x, text_y, n->title, color, COLOR_BG);
-    
+    if (n->current_y + 10 >= 0)
+        font_draw_active(text_x, (uint32_t)(n->current_y + 10), n->title, 12, color);
+
     char msg[64];
     strncpy(msg, n->message, 63);
     msg[63] = '\0';
-    
     if (strlen(msg) > 35) {
-        msg[32] = '.';
-        msg[33] = '.';
-        msg[34] = '.';
-        msg[35] = '\0';
+        msg[32] = '.'; msg[33] = '.'; msg[34] = '.'; msg[35] = '\0';
     }
-    
-    vesa_draw_text(text_x, n->current_y + 30, msg, COLOR_TEXT, COLOR_BG);
-    
+    if (n->current_y + 30 >= 0)
+        font_draw_active(text_x, (uint32_t)(n->current_y + 30), msg, 12, COLOR_TEXT);
+
     uint32_t close_x = x + NOTIF_WIDTH - 20;
-    uint32_t close_y = n->current_y + 5;
-    vesa_draw_line(close_x, close_y, close_x + 10, close_y + 10, COLOR_CLOSE);
-    vesa_draw_line(close_x + 10, close_y, close_x, close_y + 10, COLOR_CLOSE);
-    
-    vesa_mark_dirty(x, n->current_y, NOTIF_WIDTH, NOTIF_HEIGHT);
+    if (n->current_y + 5 >= 0) {
+        uint32_t close_y = (uint32_t)(n->current_y + 5);
+        vesa_draw_line(close_x, close_y, close_x + 10, close_y + 10, COLOR_CLOSE);
+        vesa_draw_line(close_x + 10, close_y, close_x, close_y + 10, COLOR_CLOSE);
+    }
+
+    notif_mark_dirty_y(n->current_y);
 }
 
 static void notif_draw_all(void) {
@@ -183,101 +218,111 @@ static void notif_open_modal(int index) {
     notif.modal_src_index = index;
     notif.modal_freeze_tick = timer_get_ticks();
 
-    uint32_t title_len = strlen("Notification Details");
-    uint32_t source_len = strlen("Source: ") + strlen(notif.modal_source.title);
-    uint32_t message_len = strlen("Message: ") + strlen(notif.modal_source.message);
-    uint32_t level_len = strlen("Level: ") + strlen(notif_get_type_string(notif.modal_source.type));
+    const char* title_str = L("notif.details");
+    char src_buf[NOTIF_MAX_MSG + 32];
+    char msg_buf[NOTIF_MAX_MSG + 32];
+    char lvl_buf[NOTIF_MAX_MSG + 32];
+    snprintf(src_buf, sizeof(src_buf), L("notif.source_fmt"), notif.modal_source.title);
+    snprintf(msg_buf, sizeof(msg_buf), L("notif.message_fmt"), notif.modal_source.message);
+    snprintf(lvl_buf, sizeof(lvl_buf), L("notif.level_fmt"),
+             notif_get_type_string(notif.modal_source.type));
+    const char* source_str  = src_buf;
+    const char* message_str = msg_buf;
+    const char* level_str   = lvl_buf;
 
-    uint32_t max_chars = title_len;
-    if (source_len > max_chars) max_chars = source_len;
-    if (message_len > max_chars) max_chars = message_len;
-    if (level_len > max_chars) max_chars = level_len;
+    pfont_t* pf = (pfont_t*)font_active_for_size(12);
+    uint32_t max_chars = 0;
+    if (pf) {
+        int tw = font_measure_text(pf, title_str);
+        int sw = font_measure_text(pf, source_str);
+        int mw = font_measure_text(pf, message_str);
+        int lw = font_measure_text(pf, level_str);
+        if (sw > tw) tw = sw;
+        if (mw > tw) tw = mw;
+        if (lw > tw) tw = lw;
+        max_chars = (uint32_t)tw;
+    } else {
+        uint32_t tl = strlen(title_str);
+        uint32_t sl = strlen(source_str);
+        uint32_t ml = strlen(message_str);
+        uint32_t ll = strlen(level_str);
+        if (sl > tl) tl = sl;
+        if (ml > tl) tl = ml;
+        if (ll > tl) tl = ll;
+        max_chars = tl * 8;
+    }
 
-    notif.modal_w = (max_chars * 8) + 40; 
+    notif.modal_w = max_chars + 40;
     if (notif.modal_w < 350) notif.modal_w = 350;
     if (notif.modal_w > notif.screen_w - 40) notif.modal_w = notif.screen_w - 40;
-
     notif.modal_h = 160;
-    
     notif.modal_x = (notif.screen_w - notif.modal_w) / 2;
     notif.modal_y = (notif.screen_h - notif.modal_h) / 2;
-
     notif.modal_btn_w = 80;
     notif.modal_btn_h = 24;
     notif.modal_btn_x = notif.modal_x + (notif.modal_w - notif.modal_btn_w) / 2;
     notif.modal_btn_y = notif.modal_y + notif.modal_h - 35;
 
+    notif_invalidate_under();
     vesa_mark_dirty(notif.modal_x, notif.modal_y, notif.modal_w, notif.modal_h);
 }
 
 static void notif_draw_modal(void) {
     if (!notif.modal_active) return;
 
-    for (uint32_t j = 0; j < notif.modal_h; j++) {
-        for (uint32_t i = 0; i < notif.modal_w; i++) {
-            uint32_t px = notif.modal_x + i;
-            uint32_t py = notif.modal_y + j;
+    vesa_draw_rect(notif.modal_x, notif.modal_y, notif.modal_w, notif.modal_h, COLOR_MODAL_BG);
+    vesa_draw_rect(notif.modal_x, notif.modal_y, notif.modal_w, 25,
+                   notif_get_color(notif.modal_source.type));
 
-            if (j < 25) {
-                vesa_put_pixel(px, py, notif_get_color(notif.modal_source.type));
-            } else {
-                vesa_put_pixel(px, py, COLOR_MODAL_BG);
-            }
+    vesa_draw_rect(notif.modal_x, notif.modal_y, notif.modal_w, 1, COLOR_BORDER);
+    vesa_draw_rect(notif.modal_x, notif.modal_y + notif.modal_h - 1, notif.modal_w, 1, COLOR_BORDER);
+    vesa_draw_rect(notif.modal_x, notif.modal_y, 1, notif.modal_h, COLOR_BORDER);
+    vesa_draw_rect(notif.modal_x + notif.modal_w - 1, notif.modal_y, 1, notif.modal_h, COLOR_BORDER);
 
-            if (j == 0 || j == notif.modal_h - 1 || i == 0 || i == notif.modal_w - 1) {
-                vesa_put_pixel(px, py, COLOR_BORDER);
-            }
-        }
-    }
+    font_draw_active(notif.modal_x + 10, notif.modal_y + 5, L("notif.details"),
+                     12, 0xFFFFFF);
 
-    vesa_draw_text(notif.modal_x + 10, notif.modal_y + 5, "Notification Details", 0xFFFFFF, notif_get_color(notif.modal_source.type));
+    char buf[NOTIF_MAX_MSG + 32];
+    snprintf(buf, sizeof(buf), L("notif.source_fmt"), notif.modal_source.title);
+    font_draw_active(notif.modal_x + 15, notif.modal_y + 40, buf, 12, COLOR_TEXT);
+    snprintf(buf, sizeof(buf), L("notif.message_fmt"), notif.modal_source.message);
+    font_draw_active(notif.modal_x + 15, notif.modal_y + 60, buf, 12, COLOR_TEXT);
+    snprintf(buf, sizeof(buf), L("notif.level_fmt"), notif_get_type_string(notif.modal_source.type));
+    font_draw_active(notif.modal_x + 15, notif.modal_y + 80, buf, 12, COLOR_TEXT);
 
-    char buf[NOTIF_MAX_MSG + 16];
-    
-    sprintf(buf, "Source: %s", notif.modal_source.title);
-    vesa_draw_text(notif.modal_x + 15, notif.modal_y + 40, buf, COLOR_TEXT, COLOR_MODAL_BG);
+    vesa_draw_rect(notif.modal_btn_x, notif.modal_btn_y,
+                   notif.modal_btn_w, notif.modal_btn_h, 0xD0D0D0);
+    vesa_draw_rect(notif.modal_btn_x, notif.modal_btn_y, notif.modal_btn_w, 1, 0x707070);
+    vesa_draw_rect(notif.modal_btn_x, notif.modal_btn_y + notif.modal_btn_h - 1,
+                   notif.modal_btn_w, 1, 0x707070);
+    vesa_draw_rect(notif.modal_btn_x, notif.modal_btn_y, 1, notif.modal_btn_h, 0x707070);
+    vesa_draw_rect(notif.modal_btn_x + notif.modal_btn_w - 1, notif.modal_btn_y,
+                   1, notif.modal_btn_h, 0x707070);
+    font_draw_active(notif.modal_btn_x + 20, notif.modal_btn_y + 5, L("notif.btn.close"),
+                     12, COLOR_TEXT);
 
-    sprintf(buf, "Message: %s", notif.modal_source.message);
-    vesa_draw_text(notif.modal_x + 15, notif.modal_y + 60, buf, COLOR_TEXT, COLOR_MODAL_BG);
-
-    sprintf(buf, "Level: %s", notif_get_type_string(notif.modal_source.type));
-    vesa_draw_text(notif.modal_x + 15, notif.modal_y + 80, buf, COLOR_TEXT, COLOR_MODAL_BG);
-
-    for (uint32_t j = 0; j < notif.modal_btn_h; j++) {
-        for (uint32_t i = 0; i < notif.modal_btn_w; i++) {
-            uint32_t px = notif.modal_btn_x + i;
-            uint32_t py = notif.modal_btn_y + j;
-            vesa_put_pixel(px, py, 0xD0D0D0);
-
-            if (j == 0 || j == notif.modal_btn_h - 1 || i == 0 || i == notif.modal_btn_w - 1) {
-                vesa_put_pixel(px, py, 0x707070);
-            }
-        }
-    }
-    vesa_draw_text(notif.modal_btn_x + 20, notif.modal_btn_y + 5, "Close", COLOR_TEXT, 0xD0D0D0);
-    
     vesa_mark_dirty(notif.modal_x, notif.modal_y, notif.modal_w, notif.modal_h);
 }
 
 static void notif_handle_clicks(void) {
     if (is_shutdown_mode_active()) return;
-    
     mouse_state_t mouse = mouse_get_state();
-    
+    uint32_t mx = (uint32_t)mouse.x;
+    uint32_t my = (uint32_t)mouse.y;
+
     if (notif.modal_active) {
         if (mouse.buttons & 1) {
-            if (!notif.mouse_down) {
-                notif.mouse_down = 1;
-            }
+            if (!notif.mouse_down) notif.mouse_down = 1;
         } else {
             if (notif.mouse_down) {
-                if (mouse.x >= notif.modal_btn_x && mouse.x < notif.modal_btn_x + notif.modal_btn_w &&
-                    mouse.y >= notif.modal_btn_y && mouse.y < notif.modal_btn_y + notif.modal_btn_h) {
-                    
+                if (mx >= notif.modal_btn_x && mx < notif.modal_btn_x + notif.modal_btn_w &&
+                    my >= notif.modal_btn_y && my < notif.modal_btn_y + notif.modal_btn_h) {
                     notif.modal_active = 0;
                     vesa_mark_dirty(notif.modal_x, notif.modal_y, notif.modal_w, notif.modal_h);
-                    
-                    if (notif.notifs[notif.modal_src_index].id == notif.modal_source.id) {
+                    notif_invalidate_under();
+                    if (notif.modal_src_index >= 0 &&
+                        notif.modal_src_index < NOTIF_MAX_COUNT &&
+                        notif.notifs[notif.modal_src_index].id == notif.modal_source.id) {
                         uint32_t duration = timer_get_ticks() - notif.modal_freeze_tick;
                         notif.notifs[notif.modal_src_index].created_tick += duration;
                     }
@@ -285,7 +330,7 @@ static void notif_handle_clicks(void) {
                 notif.mouse_down = 0;
             }
         }
-        return; 
+        return;
     }
 
     if (mouse.buttons & 1) {
@@ -293,57 +338,26 @@ static void notif_handle_clicks(void) {
             notif.mouse_down = 1;
             notif.clicked_index = -1;
             notif.clicked_body = 0;
-            
-            uint32_t start_y = notif.screen_h - NOTIF_HEIGHT - NOTIF_PADDING - 30;
-            int visible = 0;
-            
             for (int i = 0; i < NOTIF_MAX_COUNT; i++) {
-                if (notif.notifs[i].id == 0) continue;
-                
-                int y = start_y - visible * (NOTIF_HEIGHT + NOTIF_PADDING);
-                if (y >= 0) {
-                    if (notif_check_close(i, y, mouse.x, mouse.y)) {
-                        notif.clicked_index = i;
-                        notif.clicked_body = 0;
-                        break;
-                    }
-                    else if (notif_check_body(i, y, mouse.x, mouse.y)) {
-                        notif.clicked_index = i;
-                        notif.clicked_body = 1;
-                        break;
-                    }
-                }
-                visible++;
+                notif_t* n = &notif.notifs[i];
+                if (n->id == 0 || !notif_is_on_screen(n)) continue;
+                if (notif_check_close(n, mx, my))      { notif.clicked_index = i; notif.clicked_body = 0; break; }
+                else if (notif_check_body(n, mx, my))  { notif.clicked_index = i; notif.clicked_body = 1; break; }
             }
         }
     } else {
         if (notif.mouse_down && notif.clicked_index >= 0) {
-            uint32_t start_y = notif.screen_h - NOTIF_HEIGHT - NOTIF_PADDING - 30;
-            int visible = 0;
             int found_close = -1;
-            int found_body = -1;
-            
+            int found_body  = -1;
             for (int i = 0; i < NOTIF_MAX_COUNT; i++) {
-                if (notif.notifs[i].id == 0) continue;
-                
-                int y = start_y - visible * (NOTIF_HEIGHT + NOTIF_PADDING);
-                if (y >= 0) {
-                    if (notif_check_close(i, y, mouse.x, mouse.y)) {
-                        found_close = i;
-                        break;
-                    }
-                    else if (notif_check_body(i, y, mouse.x, mouse.y)) {
-                        found_body = i;
-                        break;
-                    }
-                }
-                visible++;
+                notif_t* n = &notif.notifs[i];
+                if (n->id == 0 || !notif_is_on_screen(n)) continue;
+                if (notif_check_close(n, mx, my))      { found_close = i; break; }
+                else if (notif_check_body(n, mx, my))  { found_body = i; break; }
             }
-            
             if (!notif.clicked_body && found_close == notif.clicked_index) {
                 notif_remove(found_close);
-            } 
-            else if (notif.clicked_body && found_body == notif.clicked_index) {
+            } else if (notif.clicked_body && found_body == notif.clicked_index) {
                 notif_open_modal(found_body);
             }
         }
@@ -360,6 +374,7 @@ void notif_init(void) {
     notif.clicked_index = -1;
     notif.screen_w = vesa_get_width();
     notif.screen_h = vesa_get_height();
+    for (int i = 0; i < NOTIF_MAX_COUNT; i++) notif.prev_y[i] = -1;
     serial_puts("[NOTIF] System initialized\n");
 }
 
@@ -377,17 +392,14 @@ void notif_error(const char* title, const char* message) {
 
 void notif_printf(notif_type_t type, const char* title, const char* format, ...) {
     if (!notif.initialized || !title || !format) return;
-    
+
     asm volatile("cli");
-    
+
     int slot = -1;
     for (int i = 0; i < NOTIF_MAX_COUNT; i++) {
-        if (notif.notifs[i].id == 0) {
-            slot = i;
-            break;
-        }
+        if (notif.notifs[i].id == 0) { slot = i; break; }
     }
-    
+
     if (slot < 0) {
         for (int i = 0; i < NOTIF_MAX_COUNT; i++) {
             if (notif.notifs[i].id != 0 && (!notif.modal_active || notif.modal_src_index != i)) {
@@ -396,24 +408,17 @@ void notif_printf(notif_type_t type, const char* title, const char* format, ...)
             }
         }
         for (int i = 0; i < NOTIF_MAX_COUNT; i++) {
-            if (notif.notifs[i].id == 0) {
-                slot = i;
-                break;
-            }
+            if (notif.notifs[i].id == 0) { slot = i; break; }
         }
-        if (slot < 0) {
-            asm volatile("sti");
-            return;
-        }
+        if (slot < 0) { asm volatile("sti"); return; }
     }
-    
+
     notif_t* n = &notif.notifs[slot];
     memset(n, 0, sizeof(notif_t));
-    
     n->type = type;
     n->created_tick = timer_get_ticks();
     n->id = notif.next_id++;
-    
+
     uint32_t start_y = notif.screen_h - NOTIF_HEIGHT - NOTIF_PADDING - 30;
     int visible_count = 0;
     for (int i = 0; i < slot; i++) {
@@ -421,21 +426,23 @@ void notif_printf(notif_type_t type, const char* title, const char* format, ...)
     }
     n->current_y = start_y - visible_count * (NOTIF_HEIGHT + NOTIF_PADDING);
     n->target_y = n->current_y;
-    
+
     strncpy(n->title, title, NOTIF_MAX_TITLE - 1);
     n->title[NOTIF_MAX_TITLE - 1] = '\0';
-    
+
     va_list args;
     va_start(args, format);
-    vsprintf(n->message, format, args);
+    vsnprintf(n->message, sizeof(n->message), format, args);
     va_end(args);
-    
     n->message[NOTIF_MAX_MSG - 1] = '\0';
-    
+
     notif.count++;
-    
+
+    notif_invalidate_under();
+    notif_mark_dirty_y(n->current_y);
+
     asm volatile("sti");
-    
+
     serial_puts("[NOTIF] ");
     serial_puts(title);
     serial_puts(": ");
@@ -445,7 +452,6 @@ void notif_printf(notif_type_t type, const char* title, const char* format, ...)
 
 void notif_update(void) {
     if (!notif.initialized) return;
-    
     if (!notif.gui_ready) {
         if (gui_state.initialized) {
             notif.gui_ready = 1;
@@ -456,17 +462,15 @@ void notif_update(void) {
             return;
         }
     }
-    
+
     notif_handle_clicks();
-    
     uint32_t current_tick = timer_get_ticks();
-    
+
     for (int i = 0; i < NOTIF_MAX_COUNT; i++) {
         if (notif.notifs[i].id == 0) continue;
-        
         notif_t* n = &notif.notifs[i];
-        
         if (n->moving) {
+            int32_t old_y = n->current_y;
             n->move_step++;
             if (n->move_step >= NOTIF_MOVE_STEPS) {
                 n->moving = 0;
@@ -475,12 +479,13 @@ void notif_update(void) {
                 float t = (float)n->move_step / NOTIF_MOVE_STEPS;
                 n->current_y = n->move_start_y + (int32_t)((n->target_y - n->move_start_y) * t);
             }
+            if (old_y != n->current_y) {
+                notif_invalidate_under();
+                notif_mark_dirty_y(old_y);
+                notif_mark_dirty_y(n->current_y);
+            }
         }
-        
-        if (notif.modal_active && notif.modal_src_index == i) {
-            continue; 
-        }
-
+        if (notif.modal_active && notif.modal_src_index == i) continue;
         if (!n->moving && current_tick - n->created_tick >= NOTIF_LIFETIME) {
             notif_remove(i);
             i--;
@@ -490,12 +495,29 @@ void notif_update(void) {
 
 void notif_render(void) {
     if (is_shutdown_mode_active()) return;
-    
-    if (notif.count > 0) {
-        notif_draw_all();
+
+    for (int i = 0; i < NOTIF_MAX_COUNT; i++) {
+        if (notif.prev_id[i] != 0) {
+            notif_mark_dirty_y(notif.prev_y[i]);
+        }
     }
-    
+    if (notif.prev_modal_active) {
+        vesa_mark_dirty(notif.prev_modal_x, notif.prev_modal_y,
+                        notif.prev_modal_w, notif.prev_modal_h);
+    }
+
+    if (notif.count > 0) notif_draw_all();
+    if (notif.modal_active) notif_draw_modal();
+
+    for (int i = 0; i < NOTIF_MAX_COUNT; i++) {
+        notif.prev_id[i] = notif.notifs[i].id;
+        notif.prev_y[i]  = notif.notifs[i].current_y;
+    }
+    notif.prev_modal_active = notif.modal_active;
     if (notif.modal_active) {
-        notif_draw_modal();
+        notif.prev_modal_x = notif.modal_x;
+        notif.prev_modal_y = notif.modal_y;
+        notif.prev_modal_w = notif.modal_w;
+        notif.prev_modal_h = notif.modal_h;
     }
 }

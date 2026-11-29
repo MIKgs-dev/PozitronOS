@@ -2,6 +2,7 @@
 #include "kernel/ports.h"
 #include "lib/string.h"
 #include "lib/mini_printf.h"
+#include "drivers/vlog.h"
 
 #define PORT 0x3F8
 
@@ -31,6 +32,7 @@ int serial_is_transmit_empty(void) {
 void serial_write(char c) {
     while (serial_is_transmit_empty() == 0);
     outb(PORT, c);
+    vlog_putc(c);
 }
 
 void serial_write_char(char c) {

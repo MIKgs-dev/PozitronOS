@@ -2,6 +2,8 @@
 #include "drivers/ports.h"
 #include "drivers/serial.h"
 #include "kernel/memory.h"
+#include "kernel/cpu_id.h"
+#include "lib/mini_printf.h"
 #include <stddef.h>
 
 #define MAX_DEVICES 64
@@ -12,7 +14,6 @@ static uint32_t device_counter = 0;
 
 static void put_hex(uint32_t value, int digits) {
     char hex_chars[] = "0123456789ABCDEF";
-    
     for(int i = digits-1; i >= 0; i--) {
         uint8_t nibble = (value >> (i * 4)) & 0xF;
         char buf[2] = {hex_chars[nibble], '\0'};
@@ -20,24 +21,40 @@ static void put_hex(uint32_t value, int digits) {
     }
 }
 
-static void create_device_name(char* dest, const char* vendor, const char* device) {
+static void create_device_name(char* dest, const char* vendor, uint16_t vendor_id,
+                               uint16_t device_id) {
     const char* s = vendor;
     char* d = dest;
-    while(*s && d < dest + 30) {
+    while(*s && d < dest + 31) {
         *d++ = *s++;
     }
-    
-    if(d < dest + 31) *d++ = ' ';
-    
-    s = device;
+    if(d < dest + 32) *d++ = ' ';
+    if(d < dest + 32) *d++ = 'P';
+    if(d < dest + 32) *d++ = 'C';
+    if(d < dest + 32) *d++ = 'I';
+    if(d < dest + 32) *d++ = ' ';
+    *d = '\0';
+
+    char tail[16];
+    const char hex[] = "0123456789ABCDEF";
+    tail[0] = hex[(vendor_id >> 12) & 0xF];
+    tail[1] = hex[(vendor_id >> 8)  & 0xF];
+    tail[2] = hex[(vendor_id >> 4)  & 0xF];
+    tail[3] = hex[vendor_id & 0xF];
+    tail[4] = ':';
+    tail[5] = hex[(device_id >> 12) & 0xF];
+    tail[6] = hex[(device_id >> 8)  & 0xF];
+    tail[7] = hex[(device_id >> 4)  & 0xF];
+    tail[8] = hex[device_id & 0xF];
+    tail[9] = '\0';
+
+    s = tail;
     while(*s && d < dest + 63) {
         *d++ = *s++;
     }
-    
     *d = '\0';
 }
 
-// ============ PCI КОНСТАНТЫ ============
 #define PCI_CONFIG_ADDRESS  0xCF8
 #define PCI_CONFIG_DATA     0xCFC
 
@@ -57,7 +74,6 @@ static void create_device_name(char* dest, const char* vendor, const char* devic
 #define PCI_INTERRUPT_PIN   0x3D
 #define PCI_SECONDARY_BUS   0x19
 
-// Vendor IDs
 #define VENDOR_INTEL        0x8086
 #define VENDOR_AMD          0x1022
 #define VENDOR_NVIDIA       0x10DE
@@ -82,7 +98,6 @@ static void create_device_name(char* dest, const char* vendor, const char* devic
 #define VENDOR_SAMSUNG      0x144D
 #define VENDOR_VIRTIO       0x1AF4
 
-// Class Codes
 #define PCI_CLASS_STORAGE       0x01
 #define PCI_CLASS_NETWORK       0x02
 #define PCI_CLASS_DISPLAY       0x03
@@ -92,156 +107,6 @@ static void create_device_name(char* dest, const char* vendor, const char* devic
 #define PCI_CLASS_WIRELESS      0x0D
 #define PCI_CLASS_INPUT         0x09
 #define PCI_CLASS_PROCESSOR     0x0B
-
-// ============ БАЗА ДАННЫХ УСТРОЙСТВ ============
-
-typedef struct {
-    uint16_t vendor;
-    uint16_t device;
-    const char* name;
-    device_type_t type;
-    const char* description;
-} pci_device_db_t;
-
-static const pci_device_db_t pci_database[] = {
-    // === ВИДЕОКАРТЫ ===
-    {0x1234, 0x1111, "QEMU VGA", DEV_GPU_VESA, "QEMU Standard VGA"},
-    {0x1B36, 0x0100, "QEMU PCIe GPU", DEV_GPU_QEMU, "QEMU PCI Express Graphics"},
-    {0x15AD, 0x0405, "VMware SVGA", DEV_GPU_VMWARE, "VMware SVGA II"},
-    {0x1AF4, 0x1050, "VirtIO GPU", DEV_VIRTIO_GPU, "VirtIO GPU Device"},
-    {0x1013, 0x00B8, "Cirrus GD5446", DEV_GPU_CIRRUS, "Cirrus Logic GD-5446"},
-    {0x8086, 0x29C2, "Intel G35", DEV_GPU_INTEL, "Intel G35 Express"},
-    {0x8086, 0x2A42, "Intel GMA 4500", DEV_GPU_INTEL, "Intel GMA 4500"},
-    {0x8086, 0x0116, "Intel HD 2000", DEV_GPU_INTEL, "Intel HD Graphics 2000"},
-    {0x8086, 0x0166, "Intel HD 4000", DEV_GPU_INTEL, "Intel HD Graphics 4000"},
-    {0x8086, 0x0412, "Intel HD 4600", DEV_GPU_INTEL, "Intel HD Graphics 4600"},
-    {0x8086, 0x1912, "Intel HD 530", DEV_GPU_INTEL, "Intel HD Graphics 530"},
-    {0x8086, 0x5916, "Intel HD 630", DEV_GPU_INTEL, "Intel HD Graphics 630"},
-    {0x10DE, 0x0020, "NVIDIA Riva TNT", DEV_GPU_NVIDIA, "NVIDIA Riva TNT"},
-    {0x10DE, 0x0100, "NVIDIA GeForce 256", DEV_GPU_NVIDIA, "NVIDIA GeForce 256"},
-    {0x10DE, 0x0170, "NVIDIA GeForce4 MX", DEV_GPU_NVIDIA, "NVIDIA GeForce4 MX"},
-    {0x10DE, 0x0614, "NVIDIA GeForce 8400", DEV_GPU_NVIDIA, "NVIDIA GeForce 8400 GS"},
-    {0x10DE, 0x1180, "NVIDIA GTX 580", DEV_GPU_NVIDIA, "NVIDIA GeForce GTX 580"},
-    {0x10DE, 0x1B06, "NVIDIA GTX 1080", DEV_GPU_NVIDIA, "NVIDIA GeForce GTX 1080"},
-    {0x1002, 0x4150, "ATI Rage 128", DEV_GPU_AMD, "ATI Rage 128 Pro"},
-    {0x1002, 0x4966, "ATI Radeon 7000", DEV_GPU_AMD, "ATI Radeon 7000"},
-    {0x1002, 0x9588, "ATI HD 4850", DEV_GPU_AMD, "ATI Radeon HD 4850"},
-    {0x1002, 0x67DF, "AMD RX 480", DEV_GPU_AMD, "AMD Radeon RX 480"},
-    {0x102B, 0x0519, "Matrox Millennium", DEV_GPU_MATROX, "Matrox Millennium"},
-    {0x102B, 0x0525, "Matrox G400", DEV_GPU_MATROX, "Matrox G400"},
-    {0x1106, 0x3108, "VIA Chrome9", DEV_GPU_VIA, "VIA Chrome9 HC"},
-    {0x1039, 0x0300, "SiS 5598", DEV_GPU_SIS, "SiS 5598 Video"},
-    {0x1039, 0x6326, "SiS 6326", DEV_GPU_SIS, "SiS 6326 AGP"},
-    
-    // === СЕТЕВЫЕ КАРТЫ ===
-    {0x8086, 0x100E, "Intel 82574L", DEV_NET_ETHERNET, "Intel 82574L Gigabit"},
-    {0x8086, 0x10D3, "Intel 82574L", DEV_NET_ETHERNET, "Intel 82574L Gigabit"},
-    {0x8086, 0x153A, "Intel I217-LM", DEV_NET_ETHERNET, "Intel I217-LM Gigabit"},
-    {0x8086, 0x15B7, "Intel I219-LM", DEV_NET_ETHERNET, "Intel I219-LM Gigabit"},
-    {0x8086, 0x15BB, "Intel I211-AT", DEV_NET_ETHERNET, "Intel I211-AT Gigabit"},
-    {0x10EC, 0x8029, "Realtek 8029", DEV_NET_ETHERNET, "Realtek RTL8029"},
-    {0x10EC, 0x8139, "Realtek 8139", DEV_NET_ETHERNET, "Realtek RTL8139"},
-    {0x10EC, 0x8168, "Realtek 8168", DEV_NET_ETHERNET, "Realtek RTL8168"},
-    {0x10EC, 0x8125, "Realtek 8125", DEV_NET_ETHERNET, "Realtek RTL8125 2.5GbE"},
-    {0x14E4, 0x1648, "Broadcom BCM57xx", DEV_NET_ETHERNET, "Broadcom NetXtreme"},
-    {0x14E4, 0x43A0, "Broadcom BCM4360", DEV_NET_WIFI, "Broadcom BCM4360 WiFi"},
-    {0x168C, 0x002A, "Atheros AR5212", DEV_NET_WIFI, "Atheros AR5212 WiFi"},
-    {0x168C, 0x0032, "Atheros AR9285", DEV_NET_WIFI, "Atheros AR9285 WiFi"},
-    {0x11AB, 0x4320, "Marvell Yukon", DEV_NET_ETHERNET, "Marvell Yukon 88E8056"},
-    {0x1AF4, 0x1000, "VirtIO Network", DEV_VIRTIO_NET, "VirtIO Network Device"},
-    
-    // === ДИСКОВЫЕ КОНТРОЛЛЕРЫ ===
-    {0x8086, 0x7010, "Intel PIIX3 IDE", DEV_DISK_IDE, "Intel 82371SB IDE"},
-    {0x8086, 0x7111, "Intel PIIX4 IDE", DEV_DISK_IDE, "Intel 82371AB IDE"},
-    {0x8086, 0x2829, "Intel ICH6 SATA", DEV_DISK_SATA, "Intel ICH6 AHCI"},
-    {0x8086, 0x2821, "Intel ICH8 SATA", DEV_DISK_SATA, "Intel ICH8 AHCI"},
-    {0x8086, 0x2922, "Intel ICH9 SATA", DEV_DISK_SATA, "Intel ICH9 AHCI"},
-    {0x8086, 0x1C02, "Intel 6 Series SATA", DEV_DISK_SATA, "Intel 6 Series AHCI"},
-    {0x8086, 0x1E02, "Intel 7 Series SATA", DEV_DISK_SATA, "Intel 7 Series AHCI"},
-    {0x8086, 0x0953, "Intel NVMe SSD", DEV_DISK_NVME, "Intel SSD 750 NVMe"},
-    {0x144D, 0xA804, "Samsung NVMe SSD", DEV_DISK_NVME, "Samsung 960 PRO"},
-    {0x1B36, 0x0010, "QEMU NVMe", DEV_DISK_NVME, "QEMU NVM Express"},
-    {0x1000, 0x0030, "LSI 53C1030", DEV_DISK_SCSI, "LSI Logic 53C1030"},
-    {0x9004, 0x5078, "Adaptec AHA-2940", DEV_DISK_SCSI, "Adaptec AHA-2940U"},
-    {0x197B, 0x2360, "JMicron JMB360", DEV_DISK_SATA, "JMicron JMB360 AHCI"},
-    {0x1AF4, 0x1001, "VirtIO Block", DEV_VIRTIO_BLOCK, "VirtIO Block Device"},
-    
-    // === USB КОНТРОЛЛЕРЫ ===
-    {0x8086, 0x2934, "Intel ICH9 USB", DEV_USB_HOST, "Intel ICH9 USB UHCI"},
-    {0x8086, 0x2938, "Intel ICH9 USB", DEV_USB_HOST, "Intel ICH9 USB EHCI"},
-    {0x8086, 0x1C2D, "Intel 6 Series USB", DEV_USB_HOST, "Intel 6 Series USB"},
-    {0x8086, 0x1E2D, "Intel 7 Series USB", DEV_USB_HOST, "Intel 7 Series USB"},
-    {0x8086, 0x2412, "Intel ICH1 USB", DEV_USB_HOST, "Intel 82801AA USB UHCI"},
-    {0x8086, 0x2415, "Intel ICH1 USB", DEV_USB_HOST, "Intel 82801AA USB EHCI"},
-    {0x8086, 0x24C2, "Intel ICH2 USB", DEV_USB_HOST, "Intel 82801BA USB UHCI"},
-    {0x8086, 0x24C4, "Intel ICH2 USB", DEV_USB_HOST, "Intel 82801BA USB EHCI"},
-    {0x8086, 0x24CD, "Intel ICH2 USB", DEV_USB_HOST, "Intel 82801BA USB2 EHCI"},
-    {0x8086, 0x24D2, "Intel ICH3 USB", DEV_USB_HOST, "Intel 82801CA USB UHCI"},
-    {0x8086, 0x24D4, "Intel ICH3 USB", DEV_USB_HOST, "Intel 82801CA USB EHCI"},
-    {0x8086, 0x24DE, "Intel ICH3 USB", DEV_USB_HOST, "Intel 82801CA USB2 EHCI"},
-    {0x8086, 0x2935, "Intel ICH9 USB", DEV_USB_HOST, "Intel ICH9 USB UHCI"},
-    {0x8086, 0x2936, "Intel ICH9 USB", DEV_USB_HOST, "Intel ICH9 USB UHCI"},
-    {0x8086, 0x2937, "Intel ICH9 USB", DEV_USB_HOST, "Intel ICH9 USB UHCI"},
-    {0x8086, 0x2939, "Intel ICH9 USB", DEV_USB_HOST, "Intel ICH9 USB2 EHCI"},
-    {0x8086, 0x293A, "Intel ICH9 USB", DEV_USB_HOST, "Intel ICH9 USB2 EHCI"},
-    {0x8086, 0x293C, "Intel ICH9 USB", DEV_USB_HOST, "Intel ICH9 USB2 EHCI"},
-    {0x8086, 0x1C26, "Intel 6 Series USB", DEV_USB_HOST, "Intel 6 Series USB UHCI"},
-    {0x8086, 0x1E26, "Intel 7 Series USB", DEV_USB_HOST, "Intel 7 Series USB UHCI"},
-    {0x8086, 0x8C26, "Intel 8 Series USB", DEV_USB_HOST, "Intel 8 Series USB UHCI"},
-    {0x8086, 0x8C2D, "Intel 8 Series USB", DEV_USB_HOST, "Intel 8 Series USB EHCI"},
-    {0x8086, 0x9C26, "Intel 9 Series USB", DEV_USB_HOST, "Intel 9 Series USB UHCI"},
-    {0x8086, 0x9C2D, "Intel 9 Series USB", DEV_USB_HOST, "Intel 9 Series USB EHCI"},
-    {0x8086, 0xA12F, "Intel 100 Series USB", DEV_USB_HOST, "Intel 100 Series USB EHCI"},
-    {0x8086, 0xA36D, "Intel 300 Series USB", DEV_USB_HOST, "Intel 300 Series USB EHCI"},
-    {0x8086, 0x7AE0, "Intel Tiger Lake USB", DEV_USB_HOST, "Intel Tiger Lake USB xHCI"},
-    {0x1106, 0x3038, "VIA USB UHCI", DEV_USB_HOST, "VIA VT83C572 USB"},
-    {0x1106, 0x3104, "VIA USB EHCI", DEV_USB_HOST, "VIA VT6202 USB2"},
-    {0x1106, 0x3038, "VIA USB UHCI", DEV_USB_HOST, "VIA VT83C572 USB UHCI"},
-    {0x1106, 0x3104, "VIA USB EHCI", DEV_USB_HOST, "VIA VT6202 USB2 EHCI"},
-    {0x1106, 0x3288, "VIA USB xHCI", DEV_USB_HOST, "VIA VL800/801 xHCI"},
-    {0x1033, 0x0035, "NEC USB UHCI", DEV_USB_HOST, "NEC µPD720100 USB UHCI"},
-    {0x1033, 0x00E0, "NEC USB EHCI", DEV_USB_HOST, "NEC µPD720100 USB2 EHCI"},
-    {0x1033, 0x0194, "Renesas USB xHCI", DEV_USB_HOST, "Renesas uPD720201/202 xHCI"},
-    {0x1022, 0x740C, "AMD USB UHCI", DEV_USB_HOST, "AMD-756 USB UHCI"},
-    {0x1022, 0x740B, "AMD USB EHCI", DEV_USB_HOST, "AMD-756 USB2 EHCI"},
-    {0x1022, 0x7814, "AMD FCH USB EHCI", DEV_USB_HOST, "AMD Hudson-2 USB2 EHCI"},
-    {0x1B21, 0x1042, "ASMedia USB EHCI", DEV_USB_HOST, "ASMedia ASM1042 USB3 xHCI"},
-    {0x1B21, 0x1142, "ASMedia USB xHCI", DEV_USB_HOST, "ASMedia ASM1142 USB3 xHCI"},
-    {0x80EE, 0xCAFE, "VirtualBox USB", DEV_USB_HOST, "VirtualBox USB Controller"},
-    {0x106B, 0x003F, "Apple USB UHCI", DEV_USB_HOST, "Apple USB UHCI Controller"},
-    {0x106B, 0x00A0, "Apple USB EHCI", DEV_USB_HOST, "Apple USB2 EHCI Controller"},
-    {0x1B36, 0x000D, "QEMU USB UHCI", DEV_USB_HOST, "QEMU QUSB2 USB UHCI"},
-    {0x1B36, 0x0011, "QEMU USB EHCI", DEV_USB_HOST, "QEMU QUSB2 USB2 EHCI"},
-    {0x1AF4, 0x1100, "VirtIO USB", DEV_USB_HOST, "VirtIO USB Controller"},
-    
-    // === ЗВУКОВЫЕ КАРТЫ ===
-    {0x8086, 0x2668, "Intel ICH6 HD Audio", DEV_AUDIO_HD, "Intel ICH6 HD Audio"},
-    {0x8086, 0x293E, "Intel ICH9 HD Audio", DEV_AUDIO_HD, "Intel ICH9 HD Audio"},
-    {0x8086, 0x1C20, "Intel 6 Series Audio", DEV_AUDIO_HD, "Intel 6 Series HD Audio"},
-    {0x1102, 0x0002, "Creative SB 1.0", DEV_AUDIO_SB16, "Creative Sound Blaster 1.0"},
-    {0x1102, 0x0008, "Creative SB Pro", DEV_AUDIO_SB16, "Creative Sound Blaster Pro"},
-    {0x1102, 0x0002, "Creative SB16", DEV_AUDIO_SB16, "Creative Sound Blaster 16"},
-    {0x10EC, 0x0888, "Realtek ALC888", DEV_AUDIO_HD, "Realtek ALC888S HD Audio"},
-    {0x10EC, 0x0892, "Realtek ALC892", DEV_AUDIO_HD, "Realtek ALC892 HD Audio"},
-    {0x125D, 0x1969, "ESS ES1969", DEV_AUDIO_ESS, "ESS ES1969 AudioDrive"},
-    {0x125D, 0x1988, "ESS ES1988", DEV_AUDIO_ESS, "ESS ES1988 Allegro"},
-    {0x1013, 0x6003, "Cirrus CS4236", DEV_AUDIO_CIRRUS, "Cirrus Logic CS4236"},
-    {0x1013, 0x6005, "Cirrus CS4237", DEV_AUDIO_CIRRUS, "Cirrus Logic CS4237"},
-    
-    // === МОСТЫ И КОНТРОЛЛЕРЫ ===
-    {0x8086, 0x1237, "Intel 440FX", DEV_HOST_BRIDGE, "Intel 440FX PCIset"},
-    {0x8086, 0x7000, "Intel PIIX3", DEV_PCI_TO_ISA, "Intel 82371SB PIIX3"},
-    {0x8086, 0x7110, "Intel PIIX4", DEV_PCI_TO_ISA, "Intel 82371AB PIIX4"},
-    {0x8086, 0x244E, "Intel 82801", DEV_PCI_TO_PCI, "Intel 82801 PCI Bridge"},
-    {0x8086, 0x2918, "Intel ICH9", DEV_PCI_TO_ISA, "Intel ICH9 LPC Bridge"},
-    {0x1106, 0x0596, "VIA VT82C596", DEV_PCI_TO_ISA, "VIA VT82C596B"},
-    {0x1106, 0x0686, "VIA VT82C686", DEV_PCI_TO_ISA, "VIA VT82C686B"},
-    {0x1022, 0x7438, "AMD 768", DEV_PCI_TO_ISA, "AMD 768 South Bridge"},
-    
-    {0, 0, NULL, DEV_UNKNOWN, NULL}
-};
-
-// ============ ISA УСТРОЙСТВА ============
 
 static const struct {
     uint16_t port;
@@ -267,8 +132,6 @@ static const struct {
     {0x03D4, "VGA CRTC", DEV_GPU_VGA, "VGA CRT Controller"},
     {0, NULL, DEV_UNKNOWN, NULL}
 };
-
-// ============ ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ============
 
 static const char* get_vendor_name(uint16_t vendor) {
     switch(vendor) {
@@ -297,37 +160,21 @@ static const char* get_vendor_name(uint16_t vendor) {
     }
 }
 
-static device_type_t get_device_type_from_db(uint16_t vendor, uint16_t device) {
-    for(int i = 0; pci_database[i].vendor != 0; i++) {
-        if(pci_database[i].vendor == vendor && 
-           pci_database[i].device == device) {
-            return pci_database[i].type;
-        }
+static device_type_t type_from_pci_class(uint8_t class, uint8_t subclass) {
+    (void)subclass;
+    switch (class) {
+        case PCI_CLASS_STORAGE:      return DEV_DISK_SATA;
+        case PCI_CLASS_NETWORK:      return DEV_NET_ETHERNET;
+        case PCI_CLASS_DISPLAY:      return DEV_GPU_VESA;
+        case PCI_CLASS_MULTIMEDIA:   return DEV_AUDIO_OTHER;
+        case PCI_CLASS_BRIDGE:       return DEV_PCI_BRIDGE;
+        case PCI_CLASS_SERIAL_BUS:   return DEV_USB_HOST;
+        case PCI_CLASS_WIRELESS:     return DEV_NET_WIFI;
+        case PCI_CLASS_INPUT:        return DEV_INPUT_OTHER;
+        case PCI_CLASS_PROCESSOR:    return DEV_CPU;
+        default:                     return DEV_UNKNOWN;
     }
-    return DEV_UNKNOWN;
 }
-
-static const char* get_device_name_from_db(uint16_t vendor, uint16_t device) {
-    for(int i = 0; pci_database[i].vendor != 0; i++) {
-        if(pci_database[i].vendor == vendor && 
-           pci_database[i].device == device) {
-            return pci_database[i].name;
-        }
-    }
-    return "Unknown Device";
-}
-
-static const char* get_device_description_from_db(uint16_t vendor, uint16_t device) {
-    for(int i = 0; pci_database[i].vendor != 0; i++) {
-        if(pci_database[i].vendor == vendor && 
-           pci_database[i].device == device) {
-            return pci_database[i].description;
-        }
-    }
-    return "Unknown PCI Device";
-}
-
-// ============ PCI ФУНКЦИИ ============
 
 static uint32_t pci_read32(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offset) {
     uint32_t address = (uint32_t)((bus << 16) | (dev << 11) | (func << 8) | (offset & 0xFC) | 0x80000000);
@@ -369,44 +216,37 @@ static void pci_enable_io_space(uint8_t bus, uint8_t dev, uint8_t func) {
     pci_write32(bus, dev, func, PCI_COMMAND, command);
 }
 
-// ============ ДОБАВЛЕНИЕ УСТРОЙСТВА В ПУЛ ============
 static hw_device_t* alloc_device(void) {
     if (device_pool_count >= MAX_DEVICES) {
         serial_puts("[SCAN] ERROR: Device pool full!\n");
         return NULL;
     }
-    
     hw_device_t* hw = &device_pool[device_pool_count++];
-    
-    // Очищаем память
     uint8_t* ptr = (uint8_t*)hw;
-    for(uint32_t i = 0; i < sizeof(hw_device_t); i++) {
-        ptr[i] = 0;
-    }
-    
+    for(uint32_t i = 0; i < sizeof(hw_device_t); i++) ptr[i] = 0;
     return hw;
 }
 
-// ============ PCI СКАНИРОВАНИЕ ============
 static void pci_add_device(uint8_t bus, uint8_t dev, uint8_t func) {
     uint16_t vendor = pci_read16(bus, dev, func, PCI_VENDOR_ID);
     if(vendor == 0xFFFF) return;
-    
+
     uint16_t device = pci_read16(bus, dev, func, PCI_DEVICE_ID);
     uint8_t class = pci_read8(bus, dev, func, PCI_CLASS_CODE);
     uint8_t subclass = pci_read8(bus, dev, func, PCI_SUBCLASS);
     uint8_t prog_if = pci_read8(bus, dev, func, PCI_PROG_IF);
     uint8_t header = pci_read8(bus, dev, func, PCI_HEADER_TYPE);
-    
+
     hw_device_t* hw = alloc_device();
     if(!hw) return;
-    
+
     hw->bus = BUS_PCI;
-    hw->type = get_device_type_from_db(vendor, device);
+    hw->type = type_from_pci_class(class, subclass);
     hw->status = DEV_STATUS_WORKING;
     hw->instance_id = device_counter++;
+    hw->id = hw->instance_id;
     hw->enabled = 1;
-    
+
     hw->pci.bus = bus;
     hw->pci.device = dev;
     hw->pci.function = func;
@@ -423,30 +263,22 @@ static void pci_add_device(uint8_t bus, uint8_t dev, uint8_t func) {
     hw->pci.subsystem_id = pci_read16(bus, dev, func, PCI_SUBSYSTEM_ID);
     hw->pci.interrupt_line = pci_read8(bus, dev, func, PCI_INTERRUPT_LINE);
     hw->pci.interrupt_pin = pci_read8(bus, dev, func, PCI_INTERRUPT_PIN);
-    
+
     for(int i = 0; i < 6; i++) {
         hw->pci.bars[i] = pci_read32(bus, dev, func, PCI_BAR0 + i * 4);
     }
-    
+
     if(hw->pci.interrupt_line != 0 && hw->pci.interrupt_line != 0xFF) {
         hw->config.irqs[0] = hw->pci.interrupt_line;
     }
-    
+
     const char* vendor_name = get_vendor_name(vendor);
-    const char* device_name = get_device_name_from_db(vendor, device);
-    create_device_name(hw->name, vendor_name, device_name);
-    
-    const char* description = get_device_description_from_db(vendor, device);
-    const char* s = description;
-    char* d = hw->description;
-    while(*s && d < hw->description + 127) {
-        *d++ = *s++;
-    }
-    *d = '\0';
-    
+    create_device_name(hw->name, vendor_name, vendor, device);
+    hw->description[0] = '\0';
+
     hw->next = device_list;
     device_list = hw;
-    
+
     serial_puts("[PCI] Found: ");
     serial_puts(hw->name);
     serial_puts(" [");
@@ -468,10 +300,10 @@ static void pci_scan_bus(uint8_t bus) {
     for(uint8_t dev = 0; dev < 32; dev++) {
         uint16_t vendor = pci_read16(bus, dev, 0, PCI_VENDOR_ID);
         if(vendor == 0xFFFF) continue;
-        
+
         uint8_t header = pci_read8(bus, dev, 0, PCI_HEADER_TYPE);
         pci_add_device(bus, dev, 0);
-        
+
         if((header & 0x80) != 0) {
             for(uint8_t func = 1; func < 8; func++) {
                 vendor = pci_read16(bus, dev, func, PCI_VENDOR_ID);
@@ -480,7 +312,7 @@ static void pci_scan_bus(uint8_t bus) {
                 }
             }
         }
-        
+
         if((header & 0x7F) == 0x01) {
             uint8_t secondary = pci_read8(bus, dev, 0, PCI_SECONDARY_BUS);
             if(secondary != 0) {
@@ -492,15 +324,15 @@ static void pci_scan_bus(uint8_t bus) {
 
 static void scan_pci(void) {
     serial_puts("[SCAN] Scanning PCI bus...\n");
-    
+
     outl(PCI_CONFIG_ADDRESS, 0x80000000);
     if(inl(PCI_CONFIG_ADDRESS) != 0x80000000) {
         serial_puts("[SCAN] PCI not available\n");
         return;
     }
-    
+
     pci_scan_bus(0);
-    
+
     uint8_t header = pci_read8(0, 0, 0, PCI_HEADER_TYPE);
     if((header & 0x80) != 0) {
         for(uint8_t func = 1; func < 8; func++) {
@@ -512,11 +344,9 @@ static void scan_pci(void) {
             }
         }
     }
-    
+
     serial_puts("[SCAN] PCI scan complete\n");
 }
-
-// ============ ISA СКАНИРОВАНИЕ ============
 
 static void add_isa_device(uint16_t port, const char* name, device_type_t type, const char* description) {
     hw_device_t* dev = device_list;
@@ -526,38 +356,35 @@ static void add_isa_device(uint16_t port, const char* name, device_type_t type, 
         }
         dev = dev->next;
     }
-    
+
     hw_device_t* hw = alloc_device();
     if(!hw) return;
-    
+
     hw->bus = BUS_ISA;
     hw->type = type;
     hw->status = DEV_STATUS_WORKING;
     hw->instance_id = device_counter++;
+    hw->id = hw->instance_id;
     hw->enabled = 1;
-    
+
     hw->isa.ports[0] = port;
     hw->config.io_ports[0] = port;
-    
+
     const char* s = name;
     char* d = hw->name;
-    while(*s && d < hw->name + 63) {
-        *d++ = *s++;
-    }
+    while(*s && d < hw->name + 63) *d++ = *s++;
     *d = '\0';
-    
+
     if(description) {
         s = description;
         d = hw->description;
-        while(*s && d < hw->description + 127) {
-            *d++ = *s++;
-        }
+        while(*s && d < hw->description + 127) *d++ = *s++;
         *d = '\0';
     }
-    
+
     hw->next = device_list;
     device_list = hw;
-    
+
     serial_puts("[ISA] Found: ");
     serial_puts(name);
     serial_puts(" at 0x");
@@ -567,12 +394,12 @@ static void add_isa_device(uint16_t port, const char* name, device_type_t type, 
 
 static void scan_isa(void) {
     serial_puts("[SCAN] Scanning ISA bus...\n");
-    
+
     for(int i = 0; isa_devices[i].port != 0; i++) {
-        add_isa_device(isa_devices[i].port, isa_devices[i].name, 
+        add_isa_device(isa_devices[i].port, isa_devices[i].name,
                       isa_devices[i].type, isa_devices[i].description);
     }
-    
+
     if((inb(0x3F8 + 5) & 0xFF) != 0xFF) {
         add_isa_device(0x3F8, "COM1 Serial", DEV_SERIAL, "COM1 Serial Port (16550A)");
     }
@@ -582,99 +409,74 @@ static void scan_isa(void) {
     if((inb(0x378 + 2) & 0xFF) != 0xFF) {
         add_isa_device(0x378, "LPT1 Parallel", DEV_PARALLEL, "LPT1 Parallel Port");
     }
-    
+
     serial_puts("[SCAN] ISA scan complete\n");
 }
 
-// ============ CPU СКАНИРОВАНИЕ ============
-
 static void scan_cpu(void) {
     serial_puts("[SCAN] Detecting CPU...\n");
-    
+
     hw_device_t* cpu = alloc_device();
     if(!cpu) return;
-    
+
     cpu->bus = BUS_SYSTEM;
     cpu->type = DEV_CPU;
     cpu->status = DEV_STATUS_WORKING;
     cpu->instance_id = device_counter++;
+    cpu->id = cpu->instance_id;
     cpu->enabled = 1;
-    
-    uint32_t eax, ebx, ecx, edx;
-    
-    asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0));
-    
-    char vendor[13];
-    *((uint32_t*)&vendor[0]) = ebx;
-    *((uint32_t*)&vendor[4]) = edx;
-    *((uint32_t*)&vendor[8]) = ecx;
-    vendor[12] = '\0';
-    
-    const char* s = vendor;
-    char* d = cpu->name;
-    while(*s && d < cpu->name + 63) {
-        *d++ = *s++;
+
+    cpu_id_info_t info;
+    cpu_id_query(&info);
+
+    int i = 0;
+    while (info.name[i] && i < 63) { cpu->name[i] = info.name[i]; i++; }
+    cpu->name[i] = 0;
+
+    i = 0;
+    while (cpu->name[i] && i < 127) { cpu->description[i] = cpu->name[i]; i++; }
+    if (info.tsc_khz > 0) {
+        cpu->description[i++] = ' ';
+        cpu->description[i++] = '[';
+        char tmp[12]; int n = 0; uint32_t v = info.tsc_khz / 1000;
+        if (v == 0) tmp[n++] = '0';
+        else while (v && n < 11) { tmp[n++] = '0' + (v % 10); v /= 10; }
+        while (n > 0) cpu->description[i++] = tmp[--n];
+        cpu->description[i++] = ' ';
+        cpu->description[i++] = 'M';
+        cpu->description[i++] = 'H';
+        cpu->description[i++] = 'z';
+        cpu->description[i++] = ']';
     }
-    *d = '\0';
-    
-    asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1));
-    cpu->cpu.family = (eax >> 8) & 0xF;
-    cpu->cpu.model = (eax >> 4) & 0xF;
-    cpu->cpu.stepping = eax & 0xF;
-    cpu->cpu.features = edx;
-    
-    s = "CPU Vendor: ";
-    d = cpu->description;
-    while(*s && d < cpu->description + 127) {
-        *d++ = *s++;
-    }
-    
-    s = vendor;
-    while(*s && d < cpu->description + 127) {
-        *d++ = *s++;
-    }
-    
-    s = ", Family: ";
-    while(*s && d < cpu->description + 127) {
-        *d++ = *s++;
-    }
-    
-    uint32_t fam = cpu->cpu.family;
-    if(fam >= 10) {
-        *d++ = '1';
-        *d++ = '0' + (fam - 10);
-    } else {
-        *d++ = '0' + fam;
-    }
-    
-    s = ", Model: ";
-    while(*s && d < cpu->description + 127) {
-        *d++ = *s++;
-    }
-    
-    uint32_t mod = cpu->cpu.model;
-    if(mod >= 10) {
-        *d++ = '1';
-        *d++ = '0' + (mod - 10);
-    } else {
-        *d++ = '0' + mod;
-    }
-    
-    *d = '\0';
-    
+    cpu->description[i] = 0;
+
+    cpu->cpu.family = info.family;
+    cpu->cpu.model = info.model;
+    cpu->cpu.stepping = info.stepping;
+    cpu->cpu.features = info.features_edx;
+
     cpu->next = device_list;
     device_list = cpu;
-    
-    serial_puts("[CPU] Found: ");
-    serial_puts(vendor);
-    serial_puts(" Family ");
-    serial_puts_num(cpu->cpu.family);
-    serial_puts(" Model ");
-    serial_puts_num(cpu->cpu.model);
-    serial_puts("\n");
-}
 
-// ============ ОБЩИЕ ФУНКЦИИ ============
+    serial_puts("[CPU] Found: ");
+    serial_puts(cpu->name);
+    serial_puts("\n");
+    if (info.brand[0]) {
+        serial_puts("[CPU] Brand: ");
+        serial_puts(info.brand);
+        serial_puts("\n");
+    }
+    if (info.freq_mhz > 0) {
+        serial_puts("[CPU] Nominal freq: ");
+        serial_puts_num(info.freq_mhz);
+        serial_puts(" MHz\n");
+    }
+    if (info.tsc_khz > 0) {
+        serial_puts("[CPU] TSC freq: ");
+        serial_puts_num(info.tsc_khz / 1000);
+        serial_puts(" MHz\n");
+    }
+}
 
 void scanner_init(void) {
     serial_puts("[SCAN] Hardware scanner initialized\n");
@@ -684,28 +486,22 @@ void scanner_init(void) {
 }
 
 void scanner_deinit(void) {
-    // Просто сбрасываем указатели — память освободится при перезагрузке
     device_list = NULL;
     device_counter = 0;
     device_pool_count = 0;
-    
     serial_puts("[SCAN] Hardware scanner deinitialized\n");
 }
 
 void scanner_scan_all(void) {
     serial_puts("\n=== HARDWARE DISCOVERY ===\n");
-    
     scan_cpu();
     scan_pci();
     scan_isa();
-    
     serial_puts("=== DISCOVERY COMPLETE ===\n");
     serial_puts("Total devices found: ");
     serial_puts_num(scanner_get_device_count());
     serial_puts("\n");
 }
-
-// ============ API ФУНКЦИИ ============
 
 hw_device_t* scanner_get_device_list(void) {
     return device_list;
@@ -714,9 +510,7 @@ hw_device_t* scanner_get_device_list(void) {
 hw_device_t* scanner_find_by_type(device_type_t type) {
     hw_device_t* dev = device_list;
     while(dev) {
-        if(dev->type == type) {
-            return dev;
-        }
+        if(dev->type == type) return dev;
         dev = dev->next;
     }
     return NULL;
@@ -725,8 +519,8 @@ hw_device_t* scanner_find_by_type(device_type_t type) {
 hw_device_t* scanner_find_by_pci(uint16_t vendor, uint16_t device) {
     hw_device_t* dev = device_list;
     while(dev) {
-        if(dev->bus == BUS_PCI && 
-           dev->pci.vendor_id == vendor && 
+        if(dev->bus == BUS_PCI &&
+           dev->pci.vendor_id == vendor &&
            dev->pci.device_id == device) {
             return dev;
         }
@@ -740,9 +534,7 @@ hw_device_t* scanner_find_by_isa(uint16_t port) {
     while(dev) {
         if(dev->bus == BUS_ISA) {
             for(int i = 0; i < 4; i++) {
-                if(dev->isa.ports[i] == port) {
-                    return dev;
-                }
+                if(dev->isa.ports[i] == port) return dev;
             }
         }
         dev = dev->next;
@@ -755,13 +547,8 @@ hw_device_t* scanner_find_by_name(const char* name) {
     while(dev) {
         const char* a = dev->name;
         const char* b = name;
-        while(*a && *b && *a == *b) {
-            a++;
-            b++;
-        }
-        if(*a == *b) {
-            return dev;
-        }
+        while(*a && *b && *a == *b) { a++; b++; }
+        if(*a == *b) return dev;
         dev = dev->next;
     }
     return NULL;
@@ -770,10 +557,7 @@ hw_device_t* scanner_find_by_name(const char* name) {
 uint32_t scanner_get_device_count(void) {
     uint32_t count = 0;
     hw_device_t* dev = device_list;
-    while(dev) {
-        count++;
-        dev = dev->next;
-    }
+    while(dev) { count++; dev = dev->next; }
     return count;
 }
 
@@ -781,9 +565,7 @@ uint32_t scanner_get_device_count_by_type(device_type_t type) {
     uint32_t count = 0;
     hw_device_t* dev = device_list;
     while(dev) {
-        if(dev->type == type) {
-            count++;
-        }
+        if(dev->type == type) count++;
         dev = dev->next;
     }
     return count;
@@ -835,12 +617,14 @@ const char* scanner_type_to_string(device_type_t type) {
         case DEV_AUDIO_SB16:    return "SB16 Audio";
         case DEV_AUDIO_ESS:     return "ESS Audio";
         case DEV_AUDIO_CIRRUS:  return "Cirrus Audio";
+        case DEV_AUDIO_OTHER:   return "Audio";
         case DEV_INPUT_PS2_KBD: return "PS/2 Keyboard";
         case DEV_INPUT_PS2_MOUSE:return "PS/2 Mouse";
         case DEV_INPUT_USB_KBD: return "USB Keyboard";
         case DEV_INPUT_USB_MOUSE:return "USB Mouse";
         case DEV_INPUT_JOYSTICK:return "Joystick";
         case DEV_INPUT_TABLET:  return "Tablet";
+        case DEV_INPUT_OTHER:   return "Input";
         case DEV_USB_HOST:      return "USB Host";
         case DEV_USB_DEVICE:    return "USB Device";
         case DEV_PCI_BRIDGE:    return "PCI Bridge";
@@ -883,68 +667,55 @@ const char* scanner_status_to_string(device_status_t status) {
 
 int scanner_enable_device(hw_device_t* device) {
     if(!device) return -1;
-    
     if(device->bus == BUS_PCI) {
         pci_enable_bus_mastering(device->pci.bus, device->pci.device, device->pci.function);
         pci_enable_memory_space(device->pci.bus, device->pci.device, device->pci.function);
         pci_enable_io_space(device->pci.bus, device->pci.device, device->pci.function);
     }
-    
     device->enabled = 1;
     device->status = DEV_STATUS_WORKING;
-    
     serial_puts("[SCAN] Enabled device: ");
     serial_puts(device->name);
     serial_puts("\n");
-    
     return 0;
 }
 
 int scanner_disable_device(hw_device_t* device) {
     if(!device) return -1;
-    
     device->enabled = 0;
     device->status = DEV_STATUS_DISABLED;
-    
     serial_puts("[SCAN] Disabled device: ");
     serial_puts(device->name);
     serial_puts("\n");
-    
     return 0;
 }
 
 int scanner_reset_device(hw_device_t* device) {
     if(!device) return -1;
-    
     if(device->bus == BUS_PCI) {
-        uint16_t command = pci_read16(device->pci.bus, device->pci.device, 
+        uint16_t command = pci_read16(device->pci.bus, device->pci.device,
                                      device->pci.function, PCI_COMMAND);
         command |= 0x0400;
-        pci_write32(device->pci.bus, device->pci.device, 
+        pci_write32(device->pci.bus, device->pci.device,
                    device->pci.function, PCI_COMMAND, command);
     }
-    
     device->status = DEV_STATUS_WORKING;
-    
     serial_puts("[SCAN] Reset device: ");
     serial_puts(device->name);
     serial_puts("\n");
-    
     return 0;
 }
 
 void scanner_dump_all(void) {
     serial_puts("\n=== HARDWARE INVENTORY ===\n");
-    
     hw_device_t* dev = device_list;
     int count = 0;
-    
     while(dev) {
         serial_puts("[");
         serial_puts(scanner_type_to_string(dev->type));
         serial_puts("] ");
         serial_puts(dev->name);
-        
+
         if(dev->bus == BUS_PCI) {
             serial_puts(" PCI:");
             serial_puts_num(dev->pci.bus);
@@ -960,26 +731,22 @@ void scanner_dump_all(void) {
         } else if(dev->bus == BUS_SYSTEM) {
             serial_puts(" System");
         }
-        
+
         serial_puts(" [");
         serial_puts(scanner_status_to_string(dev->status));
-        if(dev->enabled) {
-            serial_puts(",Enabled");
-        } else {
-            serial_puts(",Disabled");
-        }
+        if(dev->enabled) serial_puts(",Enabled");
+        else serial_puts(",Disabled");
         serial_puts("]\n");
-        
+
         if(dev->description[0]) {
             serial_puts("  ");
             serial_puts(dev->description);
             serial_puts("\n");
         }
-        
+
         dev = dev->next;
         count++;
     }
-    
     serial_puts("Total devices: ");
     serial_puts_num(count);
     serial_puts("\n");
@@ -988,10 +755,8 @@ void scanner_dump_all(void) {
 
 void scanner_dump_pci(void) {
     serial_puts("\n=== PCI DEVICES ===\n");
-    
     hw_device_t* dev = device_list;
     int count = 0;
-    
     while(dev) {
         if(dev->bus == BUS_PCI) {
             serial_puts("  ");
@@ -1019,7 +784,6 @@ void scanner_dump_pci(void) {
         }
         dev = dev->next;
     }
-    
     serial_puts("Total PCI devices: ");
     serial_puts_num(count);
     serial_puts("\n");
@@ -1028,10 +792,8 @@ void scanner_dump_pci(void) {
 
 void scanner_dump_isa(void) {
     serial_puts("\n=== ISA DEVICES ===\n");
-    
     hw_device_t* dev = device_list;
     int count = 0;
-    
     while(dev) {
         if(dev->bus == BUS_ISA) {
             serial_puts("  0x");
@@ -1043,7 +805,6 @@ void scanner_dump_isa(void) {
         }
         dev = dev->next;
     }
-    
     serial_puts("Total ISA devices: ");
     serial_puts_num(count);
     serial_puts("\n");
@@ -1052,13 +813,11 @@ void scanner_dump_isa(void) {
 
 void scanner_dump_tree(void) {
     serial_puts("\n=== DEVICE TREE ===\n");
-    
     hw_device_t* cpu = scanner_find_by_type(DEV_CPU);
     if(cpu) {
         serial_puts("CPU: ");
         serial_puts(cpu->name);
         serial_puts("\n");
-        
         hw_device_t* dev = device_list;
         while(dev) {
             if(dev != cpu) {
@@ -1071,23 +830,19 @@ void scanner_dump_tree(void) {
             dev = dev->next;
         }
     }
-    
     serial_puts("===================\n");
 }
 
 void scanner_test_all(void) {
     serial_puts("\n=== DEVICE TEST ===\n");
-    
     hw_device_t* dev = device_list;
     int tested = 0, working = 0;
-    
     while(dev) {
         serial_puts("Testing ");
         serial_puts(dev->name);
         serial_puts("... ");
-        
         if(dev->bus == BUS_PCI) {
-            uint16_t vendor = pci_read16(dev->pci.bus, dev->pci.device, 
+            uint16_t vendor = pci_read16(dev->pci.bus, dev->pci.device,
                                         dev->pci.function, PCI_VENDOR_ID);
             if(vendor != 0xFFFF) {
                 serial_puts("OK\n");
@@ -1102,11 +857,9 @@ void scanner_test_all(void) {
             dev->status = DEV_STATUS_WORKING;
             working++;
         }
-        
         tested++;
         dev = dev->next;
     }
-    
     serial_puts("Tested ");
     serial_puts_num(tested);
     serial_puts(" devices, ");
@@ -1117,11 +870,9 @@ void scanner_test_all(void) {
 
 void scanner_check_conflicts(void) {
     serial_puts("\n=== CHECKING FOR CONFLICTS ===\n");
-    
     uint32_t io_ports[256] = {0};
     uint8_t irqs[16] = {0};
     int conflicts = 0;
-    
     hw_device_t* dev = device_list;
     while(dev) {
         for(int i = 0; i < 8; i++) {
@@ -1139,7 +890,6 @@ void scanner_check_conflicts(void) {
                 }
             }
         }
-        
         for(int i = 0; i < 8; i++) {
             if(dev->config.irqs[i] != 0 && dev->config.irqs[i] != 0xFF) {
                 if(irqs[dev->config.irqs[i]] != 0) {
@@ -1154,17 +904,13 @@ void scanner_check_conflicts(void) {
                 }
             }
         }
-        
         dev = dev->next;
     }
-    
-    if(conflicts == 0) {
-        serial_puts("No conflicts found\n");
-    } else {
+    if(conflicts == 0) serial_puts("No conflicts found\n");
+    else {
         serial_puts("Found ");
         serial_puts_num(conflicts);
         serial_puts(" potential conflicts\n");
     }
-    
     serial_puts("==============================\n");
 }

@@ -1,0 +1,152 @@
+# PozitronOS language file: English (reference)
+# Format: key = value
+# Lines starting with # are comments.
+# Keys use dotted hierarchy. Suffix _fmt means printf template.
+# Suffix _1 / _2 means multi-line strings.
+# Fallback: any missing key falls back to this file.
+
+# ---- login ----
+login.title = PozitronOS Login
+login.username = Username:
+login.password = Password:
+login.button = Login
+login.verifying = Verifying...
+login.locked = Locked
+login.err.user_not_found = User not found
+login.err.wrong_password = Wrong password
+login.err.locked = Account locked
+login.err.generic = Login error
+login.err.empty_username = Please enter username
+login.err.attempts_locked = Account locked. Reboot required.
+login.hint_fmt = Hint: %s
+
+# ---- setup ----
+setup.title = PozitronOS Setup
+setup.welcome_title = Welcome to PozitronOS!
+setup.welcome_line1 = This wizard will help you set up your system.
+setup.welcome_line2 = You will create a user account and configure
+setup.welcome_line3 = basic system settings.
+setup.btn.next = Next
+setup.btn.back = Back
+setup.btn.create = Create
+setup.btn.close = Close
+setup.userinfo.title = User Information
+setup.userinfo.pcname = Computer name:
+setup.userinfo.username = Username:
+setup.userinfo.default_pcname = PozitronPC
+setup.password.title = Set Password
+setup.password.line1 = You can leave this empty for no password.
+setup.password.label = Password:
+setup.password.confirm = Confirm:
+setup.password.hint = Password hint:
+setup.autologin = Enable auto-login (will not work if password is set)
+setup.passwords_mismatch = Passwords do not match!
+setup.confirm.title = Confirm Settings
+setup.confirm.review = Please review your settings:
+setup.confirm.username_fmt = Username: %s
+setup.confirm.pcname_fmt = Computer name: %s
+setup.confirm.password_set = Password: [set]
+setup.confirm.password_none = Password: [none]
+setup.confirm.hint_fmt = Password hint: %s
+setup.confirm.hint_none = Password hint: [none]
+setup.confirm.autologin_on = Auto-login: enabled
+setup.confirm.autologin_off = Auto-login: disabled
+setup.progress.title = Setting up your system...
+setup.progress.create_user = Creating user account...
+setup.progress.config_autologin = Configuring auto-login...
+setup.progress.save_config = Saving configuration...
+setup.progress.complete = Setup complete!
+setup.progress.error_create_user = ERROR: Failed to create user account!
+setup.progress.status_fmt = %s %d%%
+setup.complete.title = Setup Complete!
+setup.complete.line1 = Your system has been configured successfully.
+setup.complete.line2 = Please login your user to continue.
+setup.lang.title = Language Selection
+setup.lang.line1 = Choose the system interface language.
+setup.lang.line2 = You can change it later in system settings.
+setup.lang.label = Language:
+
+# ---- taskbar ----
+taskbar.start = Start
+taskbar.volume = Volume
+taskbar.volume.no_device = No audio output device
+taskbar.date_time = Date and Time
+taskbar.current_time = Current time:
+taskbar.date = Date:
+
+# ---- shutdown ----
+shutdown.power_options = Power Options
+shutdown.select_action = Select power action
+shutdown.btn.shutdown = Shutdown
+shutdown.btn.reboot = Reboot
+shutdown.btn.return = Return
+shutdown.verification = Verification
+shutdown.confirm_shutdown_1 = Are you sure you want to
+shutdown.confirm_shutdown_2 = shutdown the computer?
+shutdown.confirm_reboot_1 = Are you sure you want to
+shutdown.confirm_reboot_2 = reboot the computer?
+shutdown.btn.yes = Yes
+shutdown.btn.no = No
+shutdown.preparing_shutdown = Preparing to shut down
+shutdown.preparing_reboot = Preparing to restart
+shutdown.status.wait_apps = Waiting for applications to close...
+shutdown.status.saving = Saving session...
+shutdown.status.syncing = Syncing filesystem...
+shutdown.status.umount_mnt = Unmounting filesystems...
+shutdown.status.umount_root = Unmounting root filesystem...
+shutdown.status.finalizing = Finalizing...
+
+# ---- notifications ----
+notif.details = Notification Details
+notif.source_fmt = Source: %s
+notif.message_fmt = Message: %s
+notif.level_fmt = Level: %s
+notif.info = Information
+notif.warning = Warning
+notif.error = Error
+notif.btn.close = Close
+
+# ---- window manager ----
+wm.not_responding.title = Application Not Responding
+wm.not_responding.line1 = The application is not responding.
+wm.not_responding.line2 = Do you want to wait or close it?
+wm.btn.wait = Wait
+wm.btn.close = Close
+
+# ---- installer ----
+installer.title = PozitronOS Installer
+installer.welcome_title = PozitronOS Setup
+installer.welcome_line1 = This wizard will install PozitronOS on your computer.
+installer.welcome_line2 = Make sure you have backed up your data before continuing.
+installer.btn.install = Install
+installer.btn.back = Back
+installer.select_disk = Select target disk
+installer.no_disks = No hard disks found!
+installer.no_disks_line2 = Please check your hardware and try again.
+installer.selected_fmt = Selected: Disk %d (%d MB) - OK
+installer.selected_too_small_fmt = Selected: Disk %d (%d MB) - TOO SMALL!
+installer.too_small = ERROR: Disk too small!
+installer.installing = Installing PozitronOS...
+installer.preparing = Preparing...
+installer.writing_fmt = Writing: %d%%
+installer.complete_title = System installed successfully!
+installer.restart_in_fmt = Computer will restart in %d seconds
+installer.restart_in_1 = Computer will restart in 1 second
+installer.btn.restart_now = Restart
+installer.btn.shutdown_now = Shutdown
+installer.disk_ata_slow = ATA Disk
+installer.disk_ata_slow_msg = ATA PIO mode is slower. Installation may take several minutes.
+installer.lang.title = Language Selection
+installer.lang.line1 = Choose the installer language.
+installer.lang.line2 = This will also be the default system language after install.
+installer.lang.label = Language:
+
+# ---- start menu ----
+start_menu.empty = StartMenu is empty
+
+# ---- common ----
+common.ok = OK
+common.cancel = Cancel
+common.close = Close
+common.yes = Yes
+common.no = No

@@ -15,6 +15,7 @@
 #define KEY_LSHIFT      0x2A
 #define KEY_RSHIFT      0x36
 #define KEY_LALT        0x38
+#define KEY_RALT        0x38
 #define KEY_CAPSLOCK    0x3A
 #define KEY_F1          0x3B
 #define KEY_F2          0x3C
@@ -41,6 +42,8 @@ typedef struct {
     uint8_t shift : 1;
     uint8_t ctrl  : 1;
     uint8_t alt   : 1;
+    uint8_t altgr : 1;
+    uint8_t super : 1;
     uint8_t caps  : 1;
     uint8_t numlock : 1;
     uint8_t scrolllock : 1;
@@ -48,7 +51,7 @@ typedef struct {
 
 typedef struct {
     uint8_t scancode;
-    uint8_t ascii;
+    uint32_t codepoint;
     uint8_t modifiers;
 } keyboard_event_t;
 
@@ -58,9 +61,23 @@ int keyboard_get_scancode(void);
 void keyboard_wait_for_key(void);
 char keyboard_scancode_to_char(uint8_t scancode, keyboard_state_t state);
 
-void keyboard_queue_push(uint8_t scancode, uint8_t ascii, uint8_t modifiers);
+void keyboard_queue_push(uint8_t scancode, uint32_t codepoint, uint8_t modifiers);
 int keyboard_queue_pop(keyboard_event_t* event);
 int keyboard_queue_available(void);
 void keyboard_queue_clear(void);
 
-#endif // DRIVERS_KEYBOARD_H
+int keyboard_overlay_selected_index(void);
+
+uint8_t keyboard_get_modifiers(void);
+
+void keyboard_toggle_layout(void);
+void keyboard_reload_keymap(void);
+int  keyboard_overlay_active(void);
+int  keyboard_overlay_list(char out[][8], int max);
+
+void keyboard_process_pending(void);
+
+void usb_keyboard_input_scancode(uint8_t scancode);
+void usb_keyboard_set_connected(uint8_t connected);
+
+#endif

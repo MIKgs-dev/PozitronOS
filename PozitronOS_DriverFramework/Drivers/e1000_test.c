@@ -1,4 +1,3 @@
-// e1000_test.c
 #include <kernel/drivermgr.h>
 
 #define E1000_EERD_OFFSET   0x14
@@ -25,18 +24,18 @@ static int e1000_test_init(driver_module_t* mod, const driver_api_t* api) {
 
 static int e1000_test_probe(driver_module_t* mod, hw_device_t* hw_dev) {
     const driver_api_t* api = mod->api;
-    
+
     if (!hw_dev || hw_dev->bus != BUS_PCI) return -1;
-    
-    uint32_t bar0 = api->pci_read(hw_dev->pci.bus, hw_dev->pci.device, 
+
+    uint32_t bar0 = api->pci_read(hw_dev->pci.bus, hw_dev->pci.device,
                                    hw_dev->pci.function, 0x10, 4);
-    
+
     uint32_t mmio_base = bar0 & 0xFFFFFFF0;
-    
+
     if (mmio_base == 0 || mmio_base == 0xFFFFFFF0) {
         return -1;
     }
-    
+
     hw_dev->driver_data = (void*)mmio_base;
     return 0;
 }
@@ -46,27 +45,26 @@ static int e1000_test_attach(driver_module_t* mod, hw_device_t* hw_dev, driver_c
     int success = 0;
     int attempt;
     int i, j;
-    
+
     e1000_test_priv_t* priv = (e1000_test_priv_t*)api->kmalloc(sizeof(e1000_test_priv_t));
     if (!priv) return -1;
-    
+
     uint8_t* p = (uint8_t*)priv;
     for (i = 0; i < sizeof(e1000_test_priv_t); i++) p[i] = 0;
-    
+
     priv->mmio_base = (uint32_t)hw_dev->driver_data;
     volatile uint32_t* mmio = (volatile uint32_t*)priv->mmio_base;
-    
+
     api->log("[E1000] MMIO at 0x%x", priv->mmio_base);
-    
+
     for (attempt = 0; attempt < 2; attempt++) {
         uint8_t temp_mac[6];
         int valid = 1;
-        
-        // Пробуем EERD
+
         for (i = 0; i < 3 && valid; i++) {
             uint32_t eerd_cmd = ((uint32_t)((E1000_EEPROM_MAC + i) << 8)) | E1000_EERD_START;
             mmio[E1000_EERD_OFFSET / 4] = eerd_cmd;
-            
+
             uint32_t eerd_data;
             int timeout = 1000000;
             do {
@@ -76,73 +74,71 @@ static int e1000_test_attach(driver_module_t* mod, hw_device_t* hw_dev, driver_c
                     break;
                 }
             } while (!(eerd_data & E1000_EERD_DONE));
-            
+
             if (valid) {
                 uint16_t word = (uint16_t)(eerd_data >> 16);
                 temp_mac[i * 2] = (uint8_t)(word & 0xFF);
                 temp_mac[i * 2 + 1] = (uint8_t)(word >> 8);
             }
         }
-        
+
         if (valid) {
             int all_ff = 1, all_00 = 1;
             for (j = 0; j < 6; j++) {
                 if (temp_mac[j] != 0xFF) all_ff = 0;
                 if (temp_mac[j] != 0x00) all_00 = 0;
             }
-            
+
             if (!all_ff && !all_00) {
                 for (j = 0; j < 6; j++) priv->mac[j] = temp_mac[j];
                 success = 1;
                 break;
             }
         }
-        
-        // Пробуем RAL/RAH
+
         uint32_t ral = mmio[0x5400 / 4];
         uint32_t rah = mmio[0x5404 / 4];
-        
+
         temp_mac[0] = (uint8_t)(ral & 0xFF);
         temp_mac[1] = (uint8_t)((ral >> 8) & 0xFF);
         temp_mac[2] = (uint8_t)((ral >> 16) & 0xFF);
         temp_mac[3] = (uint8_t)((ral >> 24) & 0xFF);
         temp_mac[4] = (uint8_t)(rah & 0xFF);
         temp_mac[5] = (uint8_t)((rah >> 8) & 0xFF);
-        
+
         int all_ff = 1, all_00 = 1;
         for (j = 0; j < 6; j++) {
             if (temp_mac[j] != 0xFF) all_ff = 0;
             if (temp_mac[j] != 0x00) all_00 = 0;
         }
-        
+
         if (!all_ff && !all_00) {
             for (j = 0; j < 6; j++) priv->mac[j] = temp_mac[j];
             success = 1;
             break;
         }
     }
-    
+
     if (!success) {
         api->error("[E1000] Failed to read MAC");
         api->kfree(priv);
         return -1;
     }
-    
-    // Форматируем MAC
+
     char mac_str[32];
     char hex[] = "0123456789ABCDEF";
     int pos = 0;
-    
+
     for (i = 0; i < 6; i++) {
         mac_str[pos++] = hex[(priv->mac[i] >> 4) & 0xF];
         mac_str[pos++] = hex[priv->mac[i] & 0xF];
         if (i < 5) mac_str[pos++] = ':';
     }
     mac_str[pos] = 0;
-    
+
     api->log("[E1000] MAC: %s", mac_str);
     api->log("[E1000] Attached successfully!");
-    
+
     conn->type = DRV_TYPE_NETWORK;
     conn->name = "e1000_test";
     conn->device = hw_dev;
@@ -150,7 +146,7 @@ static int e1000_test_attach(driver_module_t* mod, hw_device_t* hw_dev, driver_c
     conn->net_send = 0;
     conn->net_recv = 0;
     conn->net_set_mac = 0;
-    
+
     mod->private_data = priv;
     return 0;
 }
@@ -209,6 +205,11 @@ static driver_module_t driver_module = {
     .subclass = 0x00,
     .match_any_vendor = 0,
     .match_any_device = 0,
+    .bus = DRV_BUS_PCI,
+    .match_type = DEV_UNKNOWN,
+    .device_name = "Intel 82574L Gigabit",
+    .device_description = "Intel 82574L Gigabit Ethernet",
+    .device_type = DEV_NET_ETHERNET,
     .state = DRV_STATE_LOADED,
     .refcount = 0,
     .loaded = 1,

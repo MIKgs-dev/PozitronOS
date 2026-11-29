@@ -19,16 +19,19 @@ typedef enum {
     EVENT_USB_MSC_DETACH,
     EVENT_QUIT,
     
-    EVENT_TEXT_INPUT,           // Ввод текста (с учетом раскладки)
-    EVENT_FOCUS_CHANGE,         // Изменение фокуса
-    EVENT_WINDOW_CLOSE,         // Закрытие окна
-    EVENT_WINDOW_MINIMIZE,      // Сворачивание
-    EVENT_WINDOW_MAXIMIZE,      // Разворачивание
-    EVENT_WINDOW_RESTORE,       // Восстановление
-    EVENT_SCROLL,               // Скролл (колесико или полоса)
-    EVENT_DRAG_START,           // Начало перетаскивания
-    EVENT_DRAG,                 // Перетаскивание
-    EVENT_DRAG_END              // Конец перетаскивания
+    EVENT_TEXT_INPUT,
+    EVENT_FOCUS_CHANGE,
+    EVENT_WINDOW_CLOSE,
+    EVENT_WINDOW_MINIMIZE,
+    EVENT_WINDOW_MAXIMIZE,
+    EVENT_WINDOW_RESTORE,
+    EVENT_SCROLL,
+    EVENT_DRAG_START,
+    EVENT_DRAG,
+    EVENT_DRAG_END,
+
+    EVENT_POWER_BUTTON,
+    EVENT_LAYOUT_CHANGE
 } event_type_t;
 
 typedef struct {
@@ -45,8 +48,8 @@ typedef struct {
         } mouse;
         struct {
             uint8_t scancode;
-            uint8_t ascii;
             uint8_t modifiers;
+            uint32_t codepoint;
         } key;
         struct {
             uint32_t from_id;
@@ -56,6 +59,10 @@ typedef struct {
             uint32_t window_id;
             uint32_t widget_id;
         } target;
+        struct {
+            char from_code[8];
+            char to_code[8];
+        } layout;
     };
 } event_t;
 
@@ -64,12 +71,17 @@ typedef struct {
 #define POZ_EVENT_MOUSE_MOVE  102
 #define POZ_EVENT_MOUSE_BUTTON 103
 #define POZ_EVENT_MOUSE_WHEEL 104
+#define POZ_EVENT_FS_CHANGE   105
+#define POZ_EVENT_CLIPBOARD_CHANGE 106
 
 #define POZ_MOD_SHIFT   0x01
 #define POZ_MOD_CTRL    0x02
 #define POZ_MOD_ALT     0x04
 #define POZ_MOD_CAPS    0x08
 #define POZ_MOD_NUM     0x10
+#define POZ_MOD_SUPER   0x20
+#define POZ_MOD_SCROLL  0x40
+#define POZ_MOD_ALTGR   0x80
 
 typedef struct {
     uint32_t type;
@@ -78,8 +90,8 @@ typedef struct {
     union {
         struct {
             uint8_t scancode;
-            uint8_t ascii;
             uint8_t modifiers;
+            uint32_t codepoint;
         } key;
         struct {
             int32_t x;
@@ -89,13 +101,16 @@ typedef struct {
             uint8_t buttons;
             int8_t wheel;
         } mouse;
+        struct {
+            uint32_t watch_id;
+        } fs;
     };
 } input_event_t;
 
 #define EVENT_PACK_MOUSE(x, y, btn) ( \
     ((uint32_t)((int16_t)(x) & 0xFFFF)) | \
     (((uint32_t)((int16_t)(y) & 0xFFFF)) << 16) | \
-    (((uint32_t)((btn) & 0xFF)) << 24) \
+    (((uint32_t)(btn) & 0xFF)) << 24) \
 )
 
 #define EVENT_UNPACK_X(data) ((int16_t)((data) & 0xFFFF))
@@ -108,4 +123,4 @@ int event_poll(event_t* event);
 int event_available(void);
 void event_clear(void);
 
-#endif // CORE_EVENT_H
+#endif

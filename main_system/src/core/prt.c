@@ -1,5 +1,6 @@
 #include "core/prt.h"
 #include "drivers/vesa.h"
+#include "drivers/serial.h"
 #include "kernel/task.h"
 
 static const char* x86_exception_messages[32] = {
@@ -51,14 +52,162 @@ static void prt_itoa(uint32_t val, char* dest) {
     dest[j] = '\0';
 }
 
+// Функция для вывода в serial
+static void prt_serial_write(const char* str) {
+    while (*str) {
+        if (*str == '\n') {
+            serial_write('\r');
+        }
+        serial_write(*str);
+        str++;
+    }
+}
+
+// Функция для вывода числа в serial
+static void prt_serial_write_num(uint32_t val) {
+    char buf[12];
+    prt_itoa(val, buf);
+    prt_serial_write(buf);
+}
+
+// Функция для вывода hex в serial
+static void prt_serial_write_hex(uint32_t val) {
+    char buf[9];
+    prt_hex_to_str(val, buf);
+    prt_serial_write("0x");
+    prt_serial_write(buf);
+}
+
 void prt_run(registers_t* r) {
     uint32_t color_white = 0x00FFFFFF;
     uint32_t color_black = 0x00000000;
     uint32_t color_yellow = 0x00FFFF00;
 
+    // ======================================================================
+    // ВЫВОД В SERIAL
+    // ======================================================================
+    prt_serial_write("\n\n========================================\n");
+    prt_serial_write("          POZITRON OS: KERNEL PANIC\n");
+    prt_serial_write("========================================\n\n");
+    
+    prt_serial_write("EXCEPTION TYPE: ");
+    if (r->int_no < 32) {
+        prt_serial_write(x86_exception_messages[r->int_no]);
+    } else {
+        prt_serial_write("Unknown Interrupt / Hardware Fault");
+    }
+    prt_serial_write(" (");
+    prt_serial_write_num(r->int_no);
+    prt_serial_write(")\n");
+    
+    prt_serial_write("CRASHED TASK  : ");
+    if (current_task) {
+        prt_serial_write("PID ");
+        prt_serial_write_num(current_task->id);
+        if (current_task->id == 0) {
+            prt_serial_write(" (Kernel Core)");
+        }
+    } else {
+        prt_serial_write("Unknown (Tasks not initialized)");
+    }
+    prt_serial_write("\n");
+    
+    uint32_t cs_selector = r->cs;
+    prt_serial_write("CPU PRIVILEGE : ");
+    if (cs_selector == 0x08 || (cs_selector & 0x3) == 0) {
+        prt_serial_write("Ring 0 (Kernel Space)");
+    } else if (cs_selector == 0x1B || (cs_selector & 0x3) == 3) {
+        prt_serial_write("Ring 3 (User Space)");
+    } else {
+        prt_serial_write("Ring Unknown");
+    }
+    prt_serial_write("\n\n");
+    
+    prt_serial_write("--- REGISTER DUMP ---\n");
+    prt_serial_write("EAX: "); prt_serial_write_hex(r->eax); prt_serial_write("  ");
+    prt_serial_write("EBX: "); prt_serial_write_hex(r->ebx); prt_serial_write("  ");
+    prt_serial_write("ECX: "); prt_serial_write_hex(r->ecx); prt_serial_write("  ");
+    prt_serial_write("EDX: "); prt_serial_write_hex(r->edx); prt_serial_write("\n");
+    
+    prt_serial_write("EDI: "); prt_serial_write_hex(r->edi); prt_serial_write("  ");
+    prt_serial_write("ESI: "); prt_serial_write_hex(r->esi); prt_serial_write("  ");
+    prt_serial_write("ESP: "); prt_serial_write_hex(r->esp); prt_serial_write("  ");
+    prt_serial_write("EBP: "); prt_serial_write_hex(r->ebp); prt_serial_write("\n");
+    
+    prt_serial_write("EIP: "); prt_serial_write_hex(r->eip); prt_serial_write("  ");
+    prt_serial_write("FLG: "); prt_serial_write_hex(r->eflags); prt_serial_write("  ");
+    prt_serial_write("CS : "); prt_serial_write_hex(cs_selector); prt_serial_write("\n");
+    
+    uint32_t cr0, cr2, cr3;
+    asm volatile("mov %%cr0, %0" : "=r"(cr0));
+    asm volatile("mov %%cr2, %0" : "=r"(cr2));
+    asm volatile("mov %%cr3, %0" : "=r"(cr3));
+    
+    prt_serial_write("CR0: "); prt_serial_write_hex(cr0); prt_serial_write("  ");
+    prt_serial_write("CR2: "); prt_serial_write_hex(cr2); prt_serial_write("  ");
+    prt_serial_write("CR3: "); prt_serial_write_hex(cr3); prt_serial_write("\n\n");
+    
+    prt_serial_write("--- CODE DUMP (AROUND EIP) ---\n");
+    uint32_t eip_start = r->eip - 8;
+    prt_serial_write("0x"); 
+    prt_serial_write_hex(eip_start);
+    prt_serial_write(": ");
+    
+    for (int k = 0; k < 16; k++) {
+        uint32_t current_addr = eip_start + k;
+        uint8_t byte = 0;
+        
+        if (current_addr >= 0x100000 && current_addr < 0xC0000000) {
+            byte = *(uint8_t*)current_addr;
+        }
+        
+        char bhex[3];
+        prt_byte_to_hex(byte, bhex);
+        
+        if (current_addr == r->eip) {
+            prt_serial_write("[");
+            prt_serial_write(bhex);
+            prt_serial_write("]");
+        } else {
+            prt_serial_write(bhex);
+            if (current_addr != r->eip - 1) {
+                prt_serial_write(" ");
+            }
+        }
+    }
+    prt_serial_write("\n");
+    
+    if (r->int_no == 14) {
+        prt_serial_write("--- MEMORY DUMP (CR2 ADDR) ---\n");
+        uint32_t cr2_start = cr2 & ~0xF;
+        prt_serial_write_hex(cr2_start);
+        prt_serial_write(": ");
+        
+        for(int k=0; k<16; k++) {
+            uint32_t c_addr = cr2_start + k;
+            uint8_t byte = 0;
+            
+            if (c_addr >= 0x1000 && c_addr < 0xFFFFFFF0) {
+                byte = *(uint8_t*)c_addr;
+            }
+            char bhex[3];
+            prt_byte_to_hex(byte, bhex);
+            prt_serial_write(bhex);
+            prt_serial_write(" ");
+        }
+        prt_serial_write("\n");
+    }
+    
+    prt_serial_write("\n========================================\n");
+    prt_serial_write("SYSTEM HALTED - PRT ACTIVE\n");
+    prt_serial_write("========================================\n");
+
+    // ======================================================================
+    // ВЫВОД НА ЭКРАН
+    // ======================================================================
     vesa_clear_back_buffer(color_black);
     prt_pixel_y = 20;
-    prt_pixel_y += 32; 
+    prt_pixel_y += 32;
 
     vesa_draw_text_rus(20, prt_pixel_y, "A critical error has occurred in PozitronOS, making it impossible to continue", color_white, color_black);
     prt_pixel_y += 16;
@@ -103,7 +252,6 @@ void prt_run(registers_t* r) {
     }
     prt_pixel_y += 16;
 
-    uint32_t cs_selector = r->cs;
     vesa_draw_text_rus(20, prt_pixel_y, "CPU PRIVILEGE : ", color_white, color_black);
     
     if (cs_selector == 0x08 || (cs_selector & 0x3) == 0) {
@@ -173,11 +321,6 @@ void prt_run(registers_t* r) {
     vesa_draw_text_rus(20, prt_pixel_y, buf, color_white, color_black);
     prt_pixel_y += 16;
 
-    uint32_t cr0, cr2, cr3;
-    asm volatile("mov %%cr0, %0" : "=r"(cr0));
-    asm volatile("mov %%cr2, %0" : "=r"(cr2));
-    asm volatile("mov %%cr3, %0" : "=r"(cr3));
-
     idx = 0;
     prt_hex_to_str(cr0, hbuf);
     buf[idx++] = 'C'; buf[idx++] = 'R'; buf[idx++] = '0'; buf[idx++] = ':'; buf[idx++] = '0'; buf[idx++] = 'x';
@@ -194,18 +337,18 @@ void prt_run(registers_t* r) {
     vesa_draw_text_rus(20, prt_pixel_y, "--- CODE DUMP (BYTES AROUND EIP) ---", color_white, color_black);
     prt_pixel_y += 20;
 
-    uint32_t eip_start = r->eip - 8;
+    uint32_t eip_start2 = r->eip - 8;
     idx = 0;
-    prt_hex_to_str(eip_start, hbuf);
+    prt_hex_to_str(eip_start2, hbuf);
     buf[idx++] = '0'; buf[idx++] = 'x';
     for(int i=0; i<8; i++) buf[idx++] = hbuf[i];
     buf[idx++] = ':'; buf[idx++] = ' ';
 
     for (int k = 0; k < 16; k++) {
-        uint32_t current_addr = eip_start + k;
+        uint32_t current_addr = eip_start2 + k;
         uint8_t byte = 0;
         
-        if (current_addr >= 0x100000 && current_addr < 0xC0000000) { 
+        if (current_addr >= 0x100000 && current_addr < 0xC0000000) {
             byte = *(uint8_t*)current_addr;
         }
 
@@ -231,15 +374,15 @@ void prt_run(registers_t* r) {
         vesa_draw_text_rus(20, prt_pixel_y, "--- MEMORY DUMP (TARGET CR2 ADDR) ---", color_white, color_black);
         prt_pixel_y += 20;
 
-        uint32_t cr2_start = cr2 & ~0xF;
+        uint32_t cr2_start2 = cr2 & ~0xF;
         idx = 0;
-        prt_hex_to_str(cr2_start, hbuf);
+        prt_hex_to_str(cr2_start2, hbuf);
         buf[idx++] = '0'; buf[idx++] = 'x';
         for(int i=0; i<8; i++) buf[idx++] = hbuf[i];
         buf[idx++] = ':'; buf[idx++] = ' ';
 
         for(int k=0; k<16; k++) {
-            uint32_t c_addr = cr2_start + k;
+            uint32_t c_addr = cr2_start2 + k;
             uint8_t byte = 0;
             
             if (c_addr >= 0x1000 && c_addr < 0xFFFFFFF0) {

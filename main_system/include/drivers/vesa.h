@@ -69,14 +69,7 @@ color_t vbe_rgb_to_color(uint8_t r, uint8_t g, uint8_t b);
 void vesa_put_pixel_rgb(uint32_t x, uint32_t y, uint8_t r, uint8_t g, uint8_t b);
 void vesa_get_pixel_rgb(uint32_t x, uint32_t y, uint8_t* r, uint8_t* g, uint8_t* b);
 
-void vesa_blit(uint32_t dst_x, uint32_t dst_y, 
-               uint32_t* src, uint32_t src_width, uint32_t src_height,
-               uint32_t src_x, uint32_t src_y, uint32_t blit_width, uint32_t blit_height);
-
-void vesa_blit_alpha(uint32_t dst_x, uint32_t dst_y,
-                    uint32_t* src, uint32_t src_width, uint32_t src_height,
-                    uint32_t src_x, uint32_t src_y, uint32_t blit_width, uint32_t blit_height,
-                    uint8_t alpha);
+void vesa_blit_alpha(uint32_t dst_x, uint32_t dst_y, const uint32_t* src, uint32_t w, uint32_t h);
 
 void vesa_draw_gradient(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                        color_t color1, color_t color2, uint8_t vertical);
@@ -103,6 +96,7 @@ uint8_t vesa_get_dirty_rect(uint32_t index, uint32_t* x, uint32_t* y, uint32_t* 
 void vesa_cache_background(void);
 void vesa_restore_background(void);
 void vesa_restore_background_dirty(void);
+void vesa_restore_rect_from_cache(int32_t x, int32_t y, uint32_t w, uint32_t h);
 void vesa_clear_dirty_region(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 void vesa_free_background_cache(void);
 uint8_t vesa_is_background_cached(void);
@@ -125,5 +119,7 @@ void vesa_set_cursor_pos(uint32_t x, uint32_t y);
 void vesa_get_cursor_pos(uint32_t* x, uint32_t* y);
 
 int vesa_set_wallpaper(const char* path);
+
+void vesa_blit(uint32_t dst_x, uint32_t dst_y, const uint32_t* src, uint32_t w, uint32_t h);
 
 #endif // DRIVERS_VESA_H

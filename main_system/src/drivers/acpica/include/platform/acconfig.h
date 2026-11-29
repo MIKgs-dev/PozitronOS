@@ -1,0 +1,8 @@
+#ifndef _ACCONFIG_H
+#define _ACCONFIG_H
+
+#define ACPI_MACHINE_WIDTH 32
+#define ACPI_USE_NATIVE_MATH64
+#define ACPI_USE_SYSTEM_INTTYPES
+
+#endif

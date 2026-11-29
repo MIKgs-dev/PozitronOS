@@ -52,5 +52,6 @@ typedef struct {
 #define ELFMAG3     'F'
 
 int elf_load(const char* path);
+int elf_load_with_args(const char* path, int argc, const char** argv);
 
 #endif

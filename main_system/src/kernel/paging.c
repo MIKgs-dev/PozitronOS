@@ -16,6 +16,7 @@ extern uint32_t acpi_tables_size;
 page_directory_t* current_directory = NULL;
 page_directory_t* kernel_directory = NULL;
 static uint32_t* page_frames = NULL;
+static uint32_t* user_frames = NULL;
 static uint32_t total_frames = 0;
 static uint32_t last_alloc_frame = 0;
 
@@ -34,6 +35,27 @@ static void clear_frame(uint32_t frame) {
     uint32_t idx = frame / 32;
     uint32_t bit = frame % 32;
     page_frames[idx] &= ~(1 << bit);
+}
+
+static void set_user_frame(uint32_t frame) {
+    if (frame >= total_frames || !user_frames) return;
+    uint32_t idx = frame / 32;
+    uint32_t bit = frame % 32;
+    user_frames[idx] |= (1 << bit);
+}
+
+static void clear_user_frame(uint32_t frame) {
+    if (frame >= total_frames || !user_frames) return;
+    uint32_t idx = frame / 32;
+    uint32_t bit = frame % 32;
+    user_frames[idx] &= ~(1 << bit);
+}
+
+static int is_user_frame(uint32_t frame) {
+    if (frame >= total_frames || !user_frames) return 0;
+    uint32_t idx = frame / 32;
+    uint32_t bit = frame % 32;
+    return (user_frames[idx] & (1 << bit)) ? 1 : 0;
 }
 
 static uint32_t find_free_frame(void) {
@@ -66,16 +88,64 @@ static uint32_t find_free_frame(void) {
     return 0xFFFFFFFF;
 }
 
+static int kernel_frame_visible(uint32_t phys) {
+    if (!kernel_directory) return 0;
+    uint32_t dir_idx = (phys >> 22) & 0x3FF;
+    uint32_t table_idx = (phys >> 12) & 0x3FF;
+    if (!(kernel_directory->entries[dir_idx] & PAGE_PRESENT)) return 0;
+    page_table_t* t = (page_table_t*)(kernel_directory->entries[dir_idx] & 0xFFFFF000);
+    return (t->entries[table_idx] & PAGE_PRESENT) ? 1 : 0;
+}
+
 uint32_t alloc_frame(void) {
-    uint32_t frame = find_free_frame();
-    if (frame == 0xFFFFFFFF) return 0;
-    set_frame(frame);
-    return FRAME_TO_ADDR(frame);
+    uint32_t total_entries = (total_frames + 31) / 32;
+    
+    for (uint32_t i = last_alloc_frame; i < total_entries; i++) {
+        if (page_frames[i] == 0xFFFFFFFF) continue;
+        for (uint32_t j = 0; j < 32; j++) {
+            uint32_t frame = i * 32 + j;
+            if (frame >= total_frames) break;
+            if (page_frames[i] & (1u << j)) continue;
+            uint32_t phys = FRAME_TO_ADDR(frame);
+            if (kernel_frame_visible(phys)) {
+                set_frame(frame);
+                set_user_frame(frame);
+                last_alloc_frame = i;
+                return phys;
+            }
+        }
+    }
+    
+    for (uint32_t i = 0; i < last_alloc_frame && i < total_entries; i++) {
+        if (page_frames[i] == 0xFFFFFFFF) continue;
+        for (uint32_t j = 0; j < 32; j++) {
+            uint32_t frame = i * 32 + j;
+            if (frame >= total_frames) break;
+            if (page_frames[i] & (1u << j)) continue;
+            uint32_t phys = FRAME_TO_ADDR(frame);
+            if (kernel_frame_visible(phys)) {
+                set_frame(frame);
+                set_user_frame(frame);
+                last_alloc_frame = i;
+                return phys;
+            }
+        }
+    }
+    
+    serial_puts("[FRAME] Out of physical frames!\n");
+    return 0;
 }
 
 void free_frame(uint32_t phys) {
     uint32_t frame = ADDR_TO_FRAME(phys);
-    if (frame < total_frames) clear_frame(frame);
+    if (frame >= total_frames) return;
+
+    if (!is_user_frame(frame)) {
+        return;
+    }
+
+    clear_user_frame(frame);
+    clear_frame(frame);
 }
 
 static void mark_frames_used(uint32_t start, uint32_t end) {
@@ -112,6 +182,8 @@ void paging_map_page(page_directory_t* dir, uint32_t virt, uint32_t phys, uint32
         if (!table) return;
         memset(table, 0, sizeof(page_table_t));
         dir->entries[dir_idx] = ((uint32_t)table) | flags | PAGE_PRESENT;
+    } else {
+        dir->entries[dir_idx] |= (flags & 0xFFF);
     }
     
     page_table_t* table = (page_table_t*)(dir->entries[dir_idx] & 0xFFFFF000);
@@ -151,7 +223,17 @@ void paging_init(void) {
     memory_info_t mem_info = get_memory_info();
     struct fb_info* fb = vesa_get_info();
     
-    total_frames = mem_info.total_memory / PAGE_SIZE;
+    uint32_t max_phys = 0;
+    mem_region_t* r = memory_regions;
+    while (r) {
+        if (r->type == MEMORY_TYPE_AVAILABLE) {
+            uint32_t end = r->base + r->size;
+            if (end > max_phys) max_phys = end;
+        }
+        r = r->next;
+    }
+    if (max_phys > 0x40000000) max_phys = 0x40000000;  /* не выше 1 ГБ */
+    total_frames = max_phys / PAGE_SIZE;
     
     uint32_t frames_size = ((total_frames + 31) / 32) * 4;
     page_frames = (uint32_t*)kmalloc(frames_size);
@@ -160,11 +242,19 @@ void paging_init(void) {
         return;
     }
     memset(page_frames, 0, frames_size);
+
+    user_frames = (uint32_t*)kmalloc(frames_size);
+    if (!user_frames) {
+        serial_puts("[PAGING] Failed to allocate user_frames bitmap\n");
+        return;
+    }
+    memset(user_frames, 0, frames_size);
     
     mark_frames_used(0x00000000, 0x0009FFFF);
     mark_frames_used(0x000A0000, 0x000BFFFF);
     mark_frames_used(0x000C0000, 0x000FFFFF);
     mark_frames_used(0x00100000, 0x00400000);
+    mark_frames_used(0x00400000, 0x01000000);
     mark_frames_used((uint32_t)&_start, (uint32_t)&end);
     mark_frames_used((uint32_t)heap_start, (uint32_t)heap_start + mem_info.heap_size);
     
@@ -304,22 +394,23 @@ void paging_init(void) {
         }
     }
     
-    serial_puts("[PAGING] Mapping heap: 0x");
-    uint32_t heap_phys = (uint32_t)heap_start & 0xFFFFF000;
-    uint32_t heap_end = ((uint32_t)heap_start + mem_info.heap_size + PAGE_SIZE - 1) & 0xFFFFF000;
-    serial_puts_num_hex(heap_phys);
+    serial_puts("[PAGING] Identity-mapping RAM: 0x");
+    uint32_t ram_start = (uint32_t)heap_start & 0xFFFFF000;
+    uint32_t ram_end = mem_info.total_memory & 0xFFFFF000;
+    if (ram_end > 0x40000000) ram_end = 0x40000000;
+    serial_puts_num_hex(ram_start);
     serial_puts(" - 0x");
-    serial_puts_num_hex(heap_end);
+    serial_puts_num_hex(ram_end);
     serial_puts("\n");
-    
-    for (uint32_t addr = heap_phys; addr < heap_end; addr += PAGE_SIZE) {
+
+    for (uint32_t addr = ram_start; addr < ram_end; addr += PAGE_SIZE) {
         uint32_t dir_idx = (addr >> 22) & 0x3FF;
         uint32_t table_idx = (addr >> 12) & 0x3FF;
-        
+    
         if (!(kernel_directory->entries[dir_idx] & PAGE_PRESENT)) {
             page_table_t* table = (page_table_t*)kmalloc_aligned(sizeof(page_table_t), PAGE_SIZE);
             if (!table) {
-                serial_puts("[PAGING] Failed to allocate page table for heap\n");
+                serial_puts("[PAGING] Failed to allocate page table for RAM\n");
                 return;
             }
             memset(table->entries, 0, sizeof(table->entries));
@@ -461,6 +552,7 @@ void paging_init(void) {
             uint32_t p_addr = acpi_tables_phys_addr + (i * PAGE_SIZE);
             
             paging_map_page(kernel_directory, v_addr, p_addr, mmio_flags);
+            paging_map_page(kernel_directory, p_addr, p_addr, PAGE_PRESENT | PAGE_WRITABLE);
         }
         
         serial_puts("[PAGING] ACPI Mapping complete.\n");
@@ -541,6 +633,15 @@ void page_fault_handler(registers_t* r) {
     }
     
     serial_puts("]\n");
+
+    serial_puts("EAX: 0x"); serial_puts_num_hex(r->eax); serial_puts("\n");
+    serial_puts("EBX: 0x"); serial_puts_num_hex(r->ebx); serial_puts("\n");
+    serial_puts("ECX: 0x"); serial_puts_num_hex(r->ecx); serial_puts("\n");
+    serial_puts("EDX: 0x"); serial_puts_num_hex(r->edx); serial_puts("\n");
+    serial_puts("ESI: 0x"); serial_puts_num_hex(r->esi); serial_puts("\n");
+    serial_puts("EDI: 0x"); serial_puts_num_hex(r->edi); serial_puts("\n");
+    serial_puts("EBP: 0x"); serial_puts_num_hex(r->ebp); serial_puts("\n");
+    serial_puts("ESP: 0x"); serial_puts_num_hex(r->esp); serial_puts("\n");
     
     serial_puts("EIP: 0x");
     serial_puts_num_hex(r->eip);

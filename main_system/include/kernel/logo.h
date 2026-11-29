@@ -14,7 +14,7 @@
 extern volatile uint8_t boot_phase;
 extern volatile uint8_t boot_progress;
 
-void show_boot_logo(void);
+void show_boot_logo(int with_progress);
 void draw_logo(uint32_t x, uint32_t y);
 void draw_test_logo(uint32_t x, uint32_t y);
 void draw_boot_progress_bar(uint32_t x, uint32_t y, uint8_t percent);

@@ -1,8 +1,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// ===================== MEMORY FUNCTIONS =====================
-
 void* memset(void* ptr, int value, size_t num) {
     unsigned char* p = (unsigned char*)ptr;
     for (size_t i = 0; i < num; i++) {
@@ -25,12 +23,10 @@ void* memmove(void* dest, const void* src, size_t num) {
     const unsigned char* s = (const unsigned char*)src;
     
     if (d < s) {
-        // Копируем вперед
         for (size_t i = 0; i < num; i++) {
             d[i] = s[i];
         }
     } else if (d > s) {
-        // Копируем назад (для перекрывающихся областей)
         for (size_t i = num; i > 0; i--) {
             d[i - 1] = s[i - 1];
         }
@@ -50,7 +46,40 @@ int memcmp(const void* ptr1, const void* ptr2, size_t num) {
     return 0;
 }
 
-// ===================== STRING FUNCTIONS =====================
+void fast_memcpy(void* dst, const void* src, uint32_t bytes) {
+    if (!dst || !src || bytes == 0) return;
+    
+    if ((((uintptr_t)dst) & 3) == 0 && (((uintptr_t)src) & 3) == 0) {
+        uint32_t* d32 = (uint32_t*)dst;
+        const uint32_t* s32 = (const uint32_t*)src;
+        uint32_t words = bytes / 4;
+        uint32_t tail = bytes & 3;
+        
+        if (words > 0) {
+            asm volatile (
+                "rep movsl\n"
+                : "+D" (d32), "+S" (s32), "+c" (words)
+                :
+                : "memory"
+            );
+        }
+        
+        if (tail > 0) {
+            uint8_t* d8 = (uint8_t*)d32;
+            const uint8_t* s8 = (const uint8_t*)s32;
+            for (uint32_t i = 0; i < tail; i++) d8[i] = s8[i];
+        }
+    } else {
+        uint8_t* d8 = (uint8_t*)dst;
+        const uint8_t* s8 = (const uint8_t*)src;
+        asm volatile (
+            "rep movsb\n"
+            : "+D" (d8), "+S" (s8), "+c" (bytes)
+            :
+            : "memory"
+        );
+    }
+}
 
 size_t strlen(const char* str) {
     size_t len = 0;
@@ -81,12 +110,10 @@ char* strncpy(char* dest, const char* src, size_t num) {
 char* strcat(char* dest, const char* src) {
     char* d = dest;
     
-    // Находим конец строки dest
     while (*d != '\0') {
         d++;
     }
     
-    // Копируем src в конец
     while ((*d++ = *src++) != '\0');
     
     return dest;
@@ -95,12 +122,10 @@ char* strcat(char* dest, const char* src) {
 char* strncat(char* dest, const char* src, size_t num) {
     char* d = dest;
     
-    // Находим конец строки dest
     while (*d != '\0') {
         d++;
     }
     
-    // Копируем не более num символов
     for (size_t i = 0; i < num; i++) {
         if ((*d = *src) == '\0') {
             break;
@@ -109,7 +134,7 @@ char* strncat(char* dest, const char* src, size_t num) {
         src++;
     }
     
-    *d = '\0'; // Всегда добавляем нулевой терминатор
+    *d = '\0';
     return dest;
 }
 
@@ -238,9 +263,6 @@ char* strstr(const char* haystack, const char* needle) {
     return NULL;
 }
 
-// ===================== ADDITIONAL FUNCTIONS =====================
-
-// Копирование с обратным порядком (для некоторых алгоритмов)
 void* memrev(void* ptr, size_t num) {
     unsigned char* p = (unsigned char*)ptr;
     unsigned char temp;
@@ -254,7 +276,6 @@ void* memrev(void* ptr, size_t num) {
     return ptr;
 }
 
-// Поиск в памяти
 void* memchr(const void* ptr, int value, size_t num) {
     const unsigned char* p = (const unsigned char*)ptr;
     
@@ -267,7 +288,6 @@ void* memchr(const void* ptr, int value, size_t num) {
     return NULL;
 }
 
-// Сравнение без учета регистра (для некоторых драйверов)
 int memcasecmp(const void* ptr1, const void* ptr2, size_t num) {
     const unsigned char* p1 = (const unsigned char*)ptr1;
     const unsigned char* p2 = (const unsigned char*)ptr2;
@@ -276,7 +296,6 @@ int memcasecmp(const void* ptr1, const void* ptr2, size_t num) {
         unsigned char c1 = p1[i];
         unsigned char c2 = p2[i];
         
-        // Приводим к нижнему регистру
         if (c1 >= 'A' && c1 <= 'Z') c1 += 32;
         if (c2 >= 'A' && c2 <= 'Z') c2 += 32;
         
@@ -287,8 +306,6 @@ int memcasecmp(const void* ptr1, const void* ptr2, size_t num) {
     
     return 0;
 }
-
-// ===================== SIMPLE ITOA (для отладки) =====================
 
 static void reverse_string(char* str, size_t length) {
     size_t start = 0;
@@ -312,20 +329,17 @@ char* itoa(int value, char* str, int base) {
     int i = 0;
     int is_negative = 0;
     
-    // Обрабатываем 0 отдельно
     if (value == 0) {
         str[i++] = '0';
         str[i] = '\0';
         return str;
     }
     
-    // Обрабатываем отрицательные числа только для десятичной системы
     if (value < 0 && base == 10) {
         is_negative = 1;
         value = -value;
     }
     
-    // Конвертируем число
     while (value != 0) {
         int remainder = value % base;
         if (remainder > 9) {
@@ -336,32 +350,26 @@ char* itoa(int value, char* str, int base) {
         value = value / base;
     }
     
-    // Добавляем знак минуса если нужно
     if (is_negative) {
         str[i++] = '-';
     }
     
     str[i] = '\0';
     
-    // Разворачиваем строку
     reverse_string(str, i);
     
     return str;
 }
-
-// ===================== SIMPLE ATOI (для отладки) =====================
 
 int atoi(const char* str) {
     int result = 0;
     int sign = 1;
     int i = 0;
     
-    // Пропускаем пробелы
     while (str[i] == ' ' || str[i] == '\t' || str[i] == '\n') {
         i++;
     }
     
-    // Определяем знак
     if (str[i] == '-') {
         sign = -1;
         i++;
@@ -369,7 +377,6 @@ int atoi(const char* str) {
         i++;
     }
     
-    // Конвертируем цифры
     while (str[i] >= '0' && str[i] <= '9') {
         result = result * 10 + (str[i] - '0');
         i++;
@@ -385,7 +392,6 @@ char* strtok(char* str, const char* delim) {
     if (str) last = str;
     if (!last || *last == '\0') return NULL;
     
-    // Пропускаем начальные разделители
     start = last;
     while (*start && strchr(delim, *start)) start++;
     if (*start == '\0') {
@@ -393,7 +399,6 @@ char* strtok(char* str, const char* delim) {
         return NULL;
     }
     
-    // Ищем конец токена
     char* end = start;
     while (*end && !strchr(delim, *end)) end++;
     
@@ -419,7 +424,6 @@ char* strtok_r(char* str, const char* delim, char** saveptr) {
         return NULL;
     }
 
-    // Пропускаем ведущие разделители
     while (*str != '\0') {
         const char* d = delim;
         int is_delim = 0;
@@ -443,7 +447,6 @@ char* strtok_r(char* str, const char* delim, char** saveptr) {
 
     token = str;
 
-    // Ищем конец токена
     while (*str != '\0') {
         const char* d = delim;
         int is_delim = 0;
@@ -464,4 +467,14 @@ char* strtok_r(char* str, const char* delim, char** saveptr) {
 
     *saveptr = NULL;
     return token;
+}
+
+int toupper(int c) {
+    if (c >= 'a' && c <= 'z') return c - ('a' - 'A');
+    return c;
+}
+
+int tolower(int c) {
+    if (c >= 'A' && c <= 'Z') return c + ('a' - 'A');
+    return c;
 }

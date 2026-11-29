@@ -25,11 +25,13 @@ static uint32_t mem_regions_count = 0;
 
 static int paging_active = 0;
 
+// ==================== SBC (Small Block Cache) ====================
 #define SBC_SIZE 128
 #define SBC_BLOCKS 4096
 static uint8_t sbc_pool[SBC_BLOCKS * SBC_SIZE];
 static uint32_t sbc_bitmap[(SBC_BLOCKS + 31) / 32];
 static uint32_t sbc_free_count = SBC_BLOCKS;
+static uint32_t sbc_used_count = 0;  // Добавляем счетчик использованных
 
 static void* sbc_alloc(void) {
     if (sbc_free_count == 0) return NULL;
@@ -40,6 +42,7 @@ static void* sbc_alloc(void) {
         if (!(sbc_bitmap[word] & (1 << bit))) {
             sbc_bitmap[word] |= (1 << bit);
             sbc_free_count--;
+            sbc_used_count++;
             return &sbc_pool[i * SBC_SIZE];
         }
     }
@@ -57,6 +60,7 @@ static void sbc_free(void* ptr) {
     if (sbc_bitmap[word] & (1 << bit)) {
         sbc_bitmap[word] &= ~(1 << bit);
         sbc_free_count++;
+        sbc_used_count--;
     }
 }
 
@@ -69,6 +73,7 @@ static int sbc_owns(void* ptr) {
 static void split_block(mem_block_t* block, uint64_t size);
 static void merge_block(mem_block_t* block);
 static mem_block_t* find_free_block(uint64_t size);
+static uint64_t find_largest_free_block(void);
 static void defragment_heap(void);
 static void compact_heap(void);
 
@@ -81,6 +86,23 @@ static heap_config_t find_best_heap_region(void);
 static void heap_init_region(void* start, uint64_t size);
 static int setup_heap_in_region(heap_config_t config);
 static int setup_fallback_heap(void);
+
+// ==================== HELPER: Поиск largest free block ====================
+static uint64_t find_largest_free_block(void) {
+    if (!heap_initialized || !heap_start) return 0;
+    
+    uint64_t largest = 0;
+    mem_block_t* current = heap_start;
+    
+    while (current) {
+        if (current->free && current->size > largest) {
+            largest = current->size;
+        }
+        current = current->next;
+    }
+    
+    return largest;
+}
 
 // ==================== LEGACY ALLOCATOR ====================
 static void* legacy_kmalloc(uint64_t size) {
@@ -114,9 +136,19 @@ static void* legacy_kmalloc(uint64_t size) {
         block = find_free_block(size);
         
         if (!block) {
+            uint64_t largest = find_largest_free_block();
             serial_puts("[MEM] Out of memory! Requested ");
             serial_puts_num((uint32_t)size);
-            serial_puts(" bytes\n");
+            serial_puts(" bytes (");
+            serial_puts_num((uint32_t)(size / 1024));
+            serial_puts(" KB)\n");
+            serial_puts("[MEM] Largest free block: ");
+            serial_puts_num((uint32_t)(largest / 1024));
+            serial_puts(" KB (");
+            serial_puts_num((uint32_t)largest);
+            serial_puts(" bytes)\n");
+            
+            // Дополнительная диагностика
             memory_stats();
             return NULL;
         }
@@ -169,10 +201,10 @@ static void legacy_kfree(void* ptr) {
     // Активное склеивание соседей
     merge_block(block);
     
-    // Периодическая компактизация (каждые 5 освобождений)
+    // Периодическая дефрагментация (каждые 10 освобождений)
     static uint32_t free_counter = 0;
     free_counter++;
-    if (free_counter % 5 == 0) {
+    if (free_counter % 10 == 0) {
         defragment_heap();
     }
 }
@@ -200,6 +232,7 @@ static void split_block(mem_block_t* block, uint64_t size) {
         new_block->next->prev = new_block;
     }
     
+    // Исправлено: обновляем heap_end если создаем новый последний блок
     if (block == heap_end) {
         heap_end = new_block;
     }
@@ -210,25 +243,31 @@ static void merge_block(mem_block_t* block) {
     
     // Склеиваем с next
     while (block->next && block->next->free) {
-        block->size += sizeof(mem_block_t) + block->next->size;
-        block->next = block->next->next;
+        mem_block_t* next_block = block->next;
+        block->size += sizeof(mem_block_t) + next_block->size;
+        block->next = next_block->next;
         if (block->next) {
             block->next->prev = block;
-        } else {
+        }
+        // Исправлено: обновляем heap_end если склеили последний блок
+        if (next_block == heap_end) {
             heap_end = block;
         }
     }
     
     // Склеиваем с prev
     if (block->prev && block->prev->free) {
-        block->prev->size += sizeof(mem_block_t) + block->size;
-        block->prev->next = block->next;
+        mem_block_t* prev_block = block->prev;
+        prev_block->size += sizeof(mem_block_t) + block->size;
+        prev_block->next = block->next;
         if (block->next) {
-            block->next->prev = block->prev;
-        } else {
-            heap_end = block->prev;
+            block->next->prev = prev_block;
         }
-        block = block->prev;
+        // Исправлено: обновляем heap_end если склеили с последним
+        if (block == heap_end) {
+            heap_end = prev_block;
+        }
+        block = prev_block;
     }
 }
 
@@ -253,8 +292,12 @@ static void compact_heap(void) {
     serial_puts("[MEM] Compacting heap...\n");
     
     // Жёсткая дефрагментация: проход до полного склеивания
-    for (int i = 0; i < 20; i++) {
+    int iterations = 0;
+    int max_iterations = 20;
+    
+    while (iterations < max_iterations) {
         defragment_heap();
+        
         // Проверяем, есть ли ещё свободные соседние блоки
         int merged = 0;
         mem_block_t* curr = heap_start;
@@ -265,10 +308,14 @@ static void compact_heap(void) {
             }
             curr = curr->next;
         }
+        
         if (!merged) break;
+        iterations++;
     }
     
-    serial_puts("[MEM] Heap compaction complete\n");
+    serial_puts("[MEM] Heap compaction complete (");
+    serial_puts_num(iterations);
+    serial_puts(" iterations)\n");
 }
 
 static mem_block_t* find_free_block(uint64_t size) {
@@ -361,8 +408,22 @@ void* kmalloc_aligned(uint32_t size, uint32_t align) {
 
 void kfree_aligned(void* ptr) {
     if (!ptr) return;
+    
     void** header = (void**)((uintptr_t)ptr - sizeof(void*));
     void* raw = *header;
+
+    if (!sbc_owns(raw)) {
+        if ((uintptr_t)raw < (uintptr_t)heap_start || 
+            (uintptr_t)raw >= (uintptr_t)heap_start + heap_total) {
+            serial_puts("[MEM] kfree_aligned: header corrupted, ptr=0x");
+            serial_puts_num_hex((uint32_t)ptr);
+            serial_puts(" raw=0x");
+            serial_puts_num_hex((uint32_t)raw);
+            serial_puts("\n");
+            return;
+        }
+    }
+    
     kfree(raw);
 }
 
@@ -699,7 +760,7 @@ void print_memory_map(void) {
 static heap_config_t find_best_heap_region(void) {
     heap_config_t config = {0};
     config.min_size = 16 * 1024 * 1024;
-    config.max_size = 1024 * 1024 * 1024;
+    config.max_size = 256 * 1024 * 1024;
     
     serial_puts("[MEM] Searching for heap region...\n");
     
@@ -750,8 +811,8 @@ static heap_config_t find_best_heap_region(void) {
             
             uint32_t heap_size = available_size;
             
-            if (heap_size > (1024 * 1024 * 1024)) {
-                heap_size = 1024 * 1024 * 1024;
+            if (heap_size > config.max_size) {
+                heap_size = config.max_size;
             }
             
             if (heap_start + heap_size > max_heap_end) {
@@ -837,6 +898,7 @@ static void heap_init_region(void* start, uint64_t size) {
     // Инициализация Small Block Cache
     memset(sbc_bitmap, 0, sizeof(sbc_bitmap));
     sbc_free_count = SBC_BLOCKS;
+    sbc_used_count = 0;
     
     add_reserved_area((uint32_t)start, (uint32_t)start + (uint32_t)size, "Heap");
     add_reserved_area((uint32_t)sbc_pool, (uint32_t)sbc_pool + sizeof(sbc_pool), "SBC");
@@ -1004,6 +1066,8 @@ void memory_init_multiboot(multiboot_info_t* mb_info) {
 
 // ==================== INFO FUNCTIONS ====================
 memory_info_t get_memory_info(void) {
+    memory_info_t info = mem_info;
+    
     if (heap_initialized) {
         mem_block_t* current = heap_start;
         uint64_t used = 0;
@@ -1022,22 +1086,23 @@ memory_info_t get_memory_info(void) {
             current = current->next;
         }
         
-        // Добавляем SBC в статистику
         uint32_t sbc_used = SBC_BLOCKS - sbc_free_count;
         used += sbc_used * SBC_SIZE;
         free += sbc_free_count * SBC_SIZE;
         
-        mem_info.heap_used = (uint32_t)used;
-        mem_info.heap_free = (uint32_t)free;
+        info.heap_used = (uint32_t)used;
+        info.heap_free = (uint32_t)free;
         
-        if (free_blocks > 1) {
-            mem_info.fragmentation = (free_blocks - 1) * 100 / free_blocks;
+        if (total_blocks > 0 && free_blocks < total_blocks) {
+            info.fragmentation = (free_blocks * 100) / total_blocks;
         } else {
-            mem_info.fragmentation = 0;
+            info.fragmentation = 0;
         }
+        
+        info.largest_block = (uint32_t)find_largest_free_block();
     }
     
-    return mem_info;
+    return info;
 }
 
 uint32_t get_total_memory(void) {
@@ -1045,7 +1110,22 @@ uint32_t get_total_memory(void) {
 }
 
 uint32_t get_free_memory(void) {
-    return mem_info.heap_free;
+    if (!heap_initialized) return 0;
+    
+    uint64_t free = 0;
+    mem_block_t* current = heap_start;
+    
+    while (current) {
+        if (current->free) {
+            free += current->size;
+        }
+        current = current->next;
+    }
+    
+    // Добавляем SBC
+    free += sbc_free_count * SBC_SIZE;
+    
+    return (uint32_t)free;
 }
 
 uint32_t get_dma_memory(void) {
@@ -1099,11 +1179,13 @@ void memory_dump(void) {
     
     // SBC статистика
     uint32_t sbc_used = SBC_BLOCKS - sbc_free_count;
-    serial_puts("  SBC:       ");
+    serial_puts("  SBC:        ");
     serial_puts_num(sbc_used);
     serial_puts(" used, ");
     serial_puts_num(sbc_free_count);
-    serial_puts(" free\n");
+    serial_puts(" free (");
+    serial_puts_num((sbc_used * SBC_SIZE) / 1024);
+    serial_puts(" KB used)\n");
     
     serial_puts("  Fragmentation: ");
     serial_puts_num(info.fragmentation);
@@ -1180,6 +1262,12 @@ void memory_stats(void) {
     serial_puts("  Fragmentation: ");
     serial_puts_num(info.fragmentation);
     serial_puts("%\n");
+    
+    // Largest free block
+    uint64_t largest = find_largest_free_block();
+    serial_puts("  Largest free: ");
+    serial_puts_num((uint32_t)(largest / 1024));
+    serial_puts(" KB\n");
 }
 
 void heap_validate(void) {
